@@ -1,10 +1,17 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/base64"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -27,41 +34,41 @@ func TestAuthInit(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {
-			creds = nil
-			err := authInit(tt.input)
+			t.Parallel()
+			c, err := parseBasicAuth(tt.input)
 			if (err != nil) != tt.wantErr {
-				t.Errorf("authInit(%q) error = %v, wantErr %v", tt.input, err, tt.wantErr)
+				t.Errorf("parseBasicAuth(%q) error = %v, wantErr %v", tt.input, err, tt.wantErr)
 			}
-			if tt.wantNil && creds != nil {
-				t.Errorf("authInit(%q) creds should be nil", tt.input)
+			if tt.wantNil && c != nil {
+				t.Errorf("parseBasicAuth(%q) creds should be nil", tt.input)
 			}
-			if !tt.wantNil && creds == nil {
-				t.Errorf("authInit(%q) creds should not be nil", tt.input)
+			if !tt.wantNil && c == nil {
+				t.Errorf("parseBasicAuth(%q) creds should not be nil", tt.input)
 			}
 		})
 	}
 }
 
 func TestAuthInitParsesCorrectly(t *testing.T) {
-	creds = nil
-	err := authInit("myuser:mypassword")
+	t.Parallel()
+	c, err := parseBasicAuth("myuser:mypassword")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if creds.Username != "myuser" {
-		t.Errorf("expected username 'myuser', got %q", creds.Username)
+	if c.Username != "myuser" {
+		t.Errorf("expected username 'myuser', got %q", c.Username)
 	}
-	if creds.Password != "mypassword" {
-		t.Errorf("expected password 'mypassword', got %q", creds.Password)
+	if c.Password != "mypassword" {
+		t.Errorf("expected password 'mypassword', got %q", c.Password)
 	}
 }
 
 func TestValidBasicAuth(t *testing.T) {
-	creds = &AuthCreds{
+	t.Parallel()
+	creds := &AuthCreds{
 		Username: "test",
 		Password: "want12345",
 	}
-	defer func() { creds = nil }()
 
 	tests := []struct {
 		username string
@@ -76,6 +83,7 @@ func TestValidBasicAuth(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.username, func(t *testing.T) {
+			t.Parallel()
 			req, err := http.NewRequest("GET", "/", nil)
 			if err != nil {
 				t.Fatalf("failed to create request: %v", err)
@@ -84,7 +92,7 @@ func TestValidBasicAuth(t *testing.T) {
 			req.Header.Set("Authorization",
 				fmt.Sprintf("Basic %s", base64.StdEncoding.EncodeToString(auth)))
 
-			valid := validBasicAuth(req)
+			valid := validBasicAuth(req, creds)
 			if tt.valid != valid {
 				t.Errorf("expected valid %t, got %t", tt.valid, valid)
 			}
@@ -93,28 +101,28 @@ func TestValidBasicAuth(t *testing.T) {
 }
 
 func TestValidBasicAuthNoCreds(t *testing.T) {
-	creds = nil
+	t.Parallel()
 	req, _ := http.NewRequest("GET", "/", nil)
-	if validBasicAuth(req) {
+	if validBasicAuth(req, nil) {
 		t.Error("validBasicAuth should return false when creds is nil")
 	}
 }
 
 func TestValidBasicAuthNoHeader(t *testing.T) {
-	creds = &AuthCreds{Username: "test", Password: "pass"}
-	defer func() { creds = nil }()
+	t.Parallel()
+	creds := &AuthCreds{Username: "test", Password: "pass"}
 
 	req, _ := http.NewRequest("GET", "/", nil)
-	if validBasicAuth(req) {
+	if validBasicAuth(req, creds) {
 		t.Error("validBasicAuth should return false when no auth header")
 	}
 }
 
 func TestBASICAUTH(t *testing.T) {
-	creds = &AuthCreds{Username: "user", Password: "pass"}
-	defer func() { creds = nil }()
+	t.Parallel()
+	creds := &AuthCreds{Username: "user", Password: "pass"}
 
-	handler := BASICAUTH(fakeFSHandler)
+	handler := basicAuthMiddleware(fakeFSHandler, creds)
 
 	t.Run("rejects unauthenticated", func(t *testing.T) {
 		req := httptest.NewRequest("GET", "/", nil)
@@ -168,6 +176,236 @@ func TestHideRootDotfiles(t *testing.T) {
 
 			if rec.Code != tt.wantStatus {
 				t.Errorf("path %q: expected %d, got %d", tt.path, tt.wantStatus, rec.Code)
+			}
+		})
+	}
+}
+
+func TestBasicAuthProtectsAllEndpoints(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "index.html"), []byte("<html><body>home</body></html>"), 0644)
+	_ = os.WriteFile(filepath.Join(dir, "secret.txt"), []byte("secret"), 0644)
+
+	lr, err := NewLiveReload("*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lr.Close()
+
+	handler := newHandler(&Config{
+		Dir:        dir,
+		Auth:       &AuthCreds{Username: "admin", Password: "secret"},
+		SPA:        "index.html",
+		Compress:   true,
+		LiveReload: lr,
+		Upload:     &UploadConfig{Dir: dir, MaxBytes: 1024 * 1024},
+		Zip:        true,
+		WebUI:      true,
+	})
+
+	endpoints := []struct {
+		method string
+		target string
+	}{
+		{http.MethodGet, "/"},
+		{http.MethodGet, "/secret.txt"},
+		{http.MethodGet, "/missing/spa/route"},
+		{http.MethodGet, "/__browse/"},
+		{http.MethodGet, "/__browse/secret.txt"},
+		{http.MethodGet, "/__zip"},
+		{http.MethodPost, "/__upload"},
+		{http.MethodGet, "/__livereload"},
+	}
+
+	for _, ep := range endpoints {
+		t.Run("unauthenticated "+ep.method+" "+ep.target, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest(ep.method, ep.target, nil)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusUnauthorized {
+				t.Errorf("%s %s without auth: got %d, want 401", ep.method, ep.target, rec.Code)
+			}
+		})
+	}
+
+	authHeader := "Basic " + base64.StdEncoding.EncodeToString([]byte("admin:secret"))
+
+	t.Run("authenticated requests succeed", func(t *testing.T) {
+		t.Parallel()
+		for _, target := range []string{"/missing/spa/route", "/__browse/", "/__zip"} {
+			req := httptest.NewRequest(http.MethodGet, target, nil)
+			req.Header.Set("Authorization", authHeader)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("GET %s with auth: got %d, want 200", target, rec.Code)
+			}
+		}
+
+		var body bytes.Buffer
+		w := multipart.NewWriter(&body)
+		part, _ := w.CreateFormFile("file", "authed.txt")
+		_, _ = part.Write([]byte("ok"))
+		_ = w.Close()
+
+		req := httptest.NewRequest(http.MethodPost, "/__upload", &body)
+		req.Header.Set("Authorization", authHeader)
+		req.Header.Set("Content-Type", w.FormDataContentType())
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Errorf("POST /__upload with auth: got %d, want 200", rec.Code)
+		}
+	})
+}
+
+func TestLiveReloadWithCompressDoesNotCorruptHTML(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "index.html"), []byte("<!DOCTYPE html><html><body><h1>Hello</h1></body></html>"), 0644)
+
+	lr, err := NewLiveReload("*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lr.Close()
+
+	handler := newHandler(&Config{
+		Dir:        dir,
+		Compress:   true,
+		LiveReload: lr,
+		SPA:        "index.html",
+	})
+
+	for _, target := range []string{"/", "/app/users/42"} {
+		t.Run(target, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest(http.MethodGet, target, nil)
+			req.Header.Set("Accept-Encoding", "gzip")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("got %d, want 200", rec.Code)
+			}
+			if rec.Header().Get("Content-Encoding") != "gzip" {
+				t.Fatalf("expected Content-Encoding: gzip, got %q", rec.Header().Get("Content-Encoding"))
+			}
+
+			gr, err := gzip.NewReader(rec.Body)
+			if err != nil {
+				t.Fatalf("gzip stream corrupted: %v", err)
+			}
+			defer gr.Close()
+
+			decompressed, err := io.ReadAll(gr)
+			if err != nil {
+				t.Fatalf("failed reading gzip body: %v", err)
+			}
+			html := string(decompressed)
+			if !strings.Contains(html, "<h1>Hello</h1>") || !strings.Contains(html, "EventSource('/__livereload')") {
+				t.Errorf("unexpected decompressed HTML: %q", html)
+			}
+		})
+	}
+}
+
+func TestParseFlagsOptionalLiveAndSPA(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		args      []string
+		wantLive  bool
+		liveVal   string
+		wantSPA   bool
+		spaVal    string
+		wantLocal bool
+		wantAuth  string
+		wantPort  int
+		wantDir   string
+	}{
+		{
+			name:     "bare live",
+			args:     []string{"--live"},
+			wantLive: true,
+			liveVal:  "*",
+			wantPort: 9011,
+			wantDir:  "./",
+		},
+		{
+			name:     "bare spa and live",
+			args:     []string{"--spa", "--live"},
+			wantLive: true,
+			liveVal:  "*",
+			wantSPA:  true,
+			spaVal:   "index.html",
+			wantPort: 9011,
+			wantDir:  "./",
+		},
+		{
+			name:     "equals values",
+			args:     []string{"--spa=app.html", "--live=*.html,*.css"},
+			wantLive: true,
+			liveVal:  "*.html,*.css",
+			wantSPA:  true,
+			spaVal:   "app.html",
+			wantPort: 9011,
+			wantDir:  "./",
+		},
+		{
+			name:     "explicit false",
+			args:     []string{"--spa=false", "--live=false"},
+			wantPort: 9011,
+			wantDir:  "./",
+		},
+		{
+			name:      "space-separated spa preserves trailing auth and local flags",
+			args:      []string{"--spa", "app.html", "--basicauth", "admin:secret", "--local", "--port", "8081"},
+			wantSPA:   true,
+			spaVal:    "app.html",
+			wantLocal: true,
+			wantAuth:  "admin:secret",
+			wantPort:  8081,
+			wantDir:   "./",
+		},
+		{
+			name:      "space-separated live preserves trailing flags",
+			args:      []string{"-live", "*.html,*.css", "-local", "-port", "8082"},
+			wantLive:  true,
+			liveVal:   "*.html,*.css",
+			wantLocal: true,
+			wantPort:  8082,
+			wantDir:   "./",
+		},
+		{
+			name:     "value-taking flag arg starting with -live is preserved",
+			args:     []string{"--dir", "-live", "--port", "9012"},
+			wantPort: 9012,
+			wantDir:  "-live",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			opts, err := parseFlags(tt.args)
+			if err != nil {
+				t.Fatalf("parseFlags(%v) unexpected error: %v", tt.args, err)
+			}
+			if opts.live.set != tt.wantLive || opts.live.val != tt.liveVal {
+				t.Errorf("live = (%v, %q), want (%v, %q)", opts.live.set, opts.live.val, tt.wantLive, tt.liveVal)
+			}
+			if opts.spa.set != tt.wantSPA || opts.spa.val != tt.spaVal {
+				t.Errorf("spa = (%v, %q), want (%v, %q)", opts.spa.set, opts.spa.val, tt.wantSPA, tt.spaVal)
+			}
+			if opts.local != tt.wantLocal || opts.basicauth != tt.wantAuth || opts.port != tt.wantPort || opts.dir != tt.wantDir {
+				t.Errorf("got local=%v auth=%q port=%d dir=%q", opts.local, opts.basicauth, opts.port, opts.dir)
 			}
 		})
 	}
