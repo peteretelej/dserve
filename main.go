@@ -151,7 +151,7 @@ func Serve(cfg *Config) error {
 	}
 
 	if cfg.Zip {
-		mux.Handle("/__zip", zipHandler("."))
+		mux.Handle("/__zip", zipHandler(".", cfg.Dotfiles))
 	}
 
 	if cfg.WebUI {

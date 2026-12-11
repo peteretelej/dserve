@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -20,7 +21,7 @@ func TestZipHandler(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(subDir, "file2.txt"), []byte("content2"), 0644)
 	_ = os.WriteFile(filepath.Join(tmpDir, ".hidden"), []byte("hidden"), 0644)
 
-	handler := zipHandler(tmpDir)
+	handler := zipHandler(tmpDir, false)
 
 	tests := []struct {
 		name       string
@@ -54,6 +55,11 @@ func TestZipHandler(t *testing.T) {
 			name:       "path traversal blocked",
 			path:       "../../../etc",
 			wantStatus: http.StatusNotFound, // Path normalization converts "../../../etc" to "etc" which doesn't exist
+		},
+		{
+			name:       "windows backslash traversal blocked",
+			path:       "%5c..%5c..%5c",
+			wantStatus: http.StatusBadRequest,
 		},
 	}
 
@@ -94,7 +100,7 @@ func TestZipDotfileExclusion(t *testing.T) {
 	_ = os.Mkdir(hiddenDir, 0755)
 	_ = os.WriteFile(filepath.Join(hiddenDir, "secret.txt"), []byte("secret"), 0644)
 
-	handler := zipHandler(tmpDir)
+	handler := zipHandler(tmpDir, false)
 
 	req := httptest.NewRequest("GET", "/__zip", nil)
 	rec := httptest.NewRecorder()
@@ -125,6 +131,50 @@ func TestZipDotfileExclusion(t *testing.T) {
 	if !found {
 		t.Error("visible.txt should be in zip")
 	}
+
+	t.Run("blocks direct zip request for root dotdir when dotfiles disabled", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/__zip?path=.hiddendir", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("got status %d, want 403", rec.Code)
+		}
+	})
+
+	t.Run("includes root dotfiles when dotfiles enabled", func(t *testing.T) {
+		allowHandler := zipHandler(tmpDir, true)
+		req := httptest.NewRequest(http.MethodGet, "/__zip", nil)
+		rec := httptest.NewRecorder()
+		allowHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("got status %d, want 200", rec.Code)
+		}
+		zr, err := zip.NewReader(bytes.NewReader(rec.Body.Bytes()), int64(rec.Body.Len()))
+		if err != nil {
+			t.Fatalf("failed to open zip: %v", err)
+		}
+		names := make(map[string]bool)
+		for _, f := range zr.File {
+			names[f.Name] = true
+		}
+		if !names[".hidden"] || !names[".hiddendir/secret.txt"] {
+			t.Errorf("expected root dotfiles when dotfiles enabled, got %v", names)
+		}
+	})
+}
+
+func TestZipSanitizesContentDisposition(t *testing.T) {
+	t.Parallel()
+
+	if got := sanitizeZipFilename(`bad"name;evil`); strings.ContainsAny(got, "\";\\\r\n") {
+		t.Errorf("sanitizeZipFilename left unsafe chars: %q", got)
+	}
+	if got := sanitizeZipFilename("line1\r\nX-Injected: 1"); strings.ContainsAny(got, "\r\n") {
+		t.Errorf("sanitizeZipFilename left CRLF: %q", got)
+	}
+	if got := sanitizeZipFilename("..."); got != "download" {
+		t.Errorf("sanitizeZipFilename(\"...\") = %q, want \"download\"", got)
+	}
 }
 
 func TestZipDirectoryContents(t *testing.T) {
@@ -135,7 +185,7 @@ func TestZipDirectoryContents(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(tmpDir, "root.txt"), []byte("root content"), 0644)
 	_ = os.WriteFile(filepath.Join(subDir, "nested.txt"), []byte("nested content"), 0644)
 
-	handler := zipHandler(tmpDir)
+	handler := zipHandler(tmpDir, false)
 
 	req := httptest.NewRequest("GET", "/__zip", nil)
 	rec := httptest.NewRecorder()
