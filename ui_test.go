@@ -18,7 +18,7 @@ func TestUIHandler(t *testing.T) {
 	_ = os.Mkdir(filepath.Join(dir, "subdir"), 0755)
 	_ = os.WriteFile(filepath.Join(dir, "subdir", "nested.txt"), []byte("nested"), 0644)
 
-	handler := uiHandler(dir, false, false, false)
+	handler := uiHandler(dir, "", false, false, false)
 
 	t.Run("serves HTML for directory", func(t *testing.T) {
 		req := httptest.NewRequest("GET", "/", nil)
@@ -137,7 +137,7 @@ func TestUIHandlerWithFeatures(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "test.txt"), []byte("test"), 0644)
 
 	t.Run("includes upload flag in data", func(t *testing.T) {
-		handler := uiHandler(dir, true, false, false)
+		handler := uiHandler(dir, "", true, false, false)
 		req := httptest.NewRequest("GET", "/", nil)
 		rec := httptest.NewRecorder()
 
@@ -153,7 +153,7 @@ func TestUIHandlerWithFeatures(t *testing.T) {
 	})
 
 	t.Run("includes zip flag in data", func(t *testing.T) {
-		handler := uiHandler(dir, false, true, false)
+		handler := uiHandler(dir, "", false, true, false)
 		req := httptest.NewRequest("GET", "/", nil)
 		rec := httptest.NewRecorder()
 
@@ -174,7 +174,7 @@ func TestUIHandlerHidesDotfiles(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, ".hidden"), []byte("secret"), 0644)
 	_ = os.WriteFile(filepath.Join(dir, "visible.txt"), []byte("public"), 0644)
 
-	handler := uiHandler(dir, false, false, false)
+	handler := uiHandler(dir, "", false, false, false)
 
 	req := httptest.NewRequest("GET", "/", nil)
 	req.Header.Set("Accept", "application/json")
@@ -194,6 +194,114 @@ func TestUIHandlerHidesDotfiles(t *testing.T) {
 	if len(files) != 1 || files[0].Name != "visible.txt" {
 		t.Errorf("expected only visible.txt, got %v", files)
 	}
+
+	t.Run("blocks direct access to root dotfile", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/.hidden", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("expected 403 for root dotfile, got %d", rec.Code)
+		}
+	})
+}
+
+func TestUIHandlerPrefixAndSecurity(t *testing.T) {
+	t.Parallel()
+
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "served")
+	_ = os.MkdirAll(filepath.Join(dir, "subdir"), 0755)
+	_ = os.WriteFile(filepath.Join(parent, "parent-secret.txt"), []byte("parent"), 0644)
+	_ = os.WriteFile(filepath.Join(dir, "index.html"), []byte("<h1>Home</h1>"), 0644)
+	_ = os.WriteFile(filepath.Join(dir, "app.mjs"), []byte("export default 1;"), 0644)
+
+	mounted := http.StripPrefix("/__browse", uiHandler(dir, "/__browse", true, true, false))
+
+	t.Run("trailing slash redirect preserves /__browse prefix", func(t *testing.T) {
+		t.Parallel()
+		req := httptest.NewRequest(http.MethodGet, "/__browse/subdir?sort=size", nil)
+		rec := httptest.NewRecorder()
+		mounted.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusMovedPermanently {
+			t.Fatalf("expected 301, got %d", rec.Code)
+		}
+		if got := rec.Header().Get("Location"); got != "/__browse/subdir/?sort=size" {
+			t.Errorf("Location = %q, want %q", got, "/__browse/subdir/?sort=size")
+		}
+		if rec.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("expected Cache-Control: no-store, got %q", rec.Header().Get("Cache-Control"))
+		}
+	})
+
+	t.Run("serves index.html directly without redirect loop", func(t *testing.T) {
+		t.Parallel()
+		req := httptest.NewRequest(http.MethodGet, "/__browse/index.html", nil)
+		rec := httptest.NewRecorder()
+		mounted.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (Location=%q)", rec.Code, rec.Header().Get("Location"))
+		}
+		if rec.Body.String() != "<h1>Home</h1>" {
+			t.Errorf("unexpected body: %q", rec.Body.String())
+		}
+	})
+
+	t.Run("serves .mjs with authoritative JS MIME type", func(t *testing.T) {
+		t.Parallel()
+		req := httptest.NewRequest(http.MethodGet, "/__browse/app.mjs", nil)
+		rec := httptest.NewRecorder()
+		mounted.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", rec.Code)
+		}
+		if !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/javascript") {
+			t.Errorf("got Content-Type %q, want text/javascript", rec.Header().Get("Content-Type"))
+		}
+	})
+
+	t.Run("blocks Windows backslash directory traversal", func(t *testing.T) {
+		t.Parallel()
+		for _, target := range []string{"/__browse/%5c..%5c", "/__browse/%5c..%5c..%5c"} {
+			req := httptest.NewRequest(http.MethodGet, target, nil)
+			req.Header.Set("Accept", "application/json")
+			rec := httptest.NewRecorder()
+			mounted.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("GET %s: got %d, want 400", target, rec.Code)
+			}
+			if strings.Contains(rec.Body.String(), "parent-secret") {
+				t.Errorf("GET %s leaked parent directory", target)
+			}
+		}
+	})
+
+	t.Run("injects basePath and template avoids innerHTML and html preview", func(t *testing.T) {
+		t.Parallel()
+		req := httptest.NewRequest(http.MethodGet, "/__browse/", nil)
+		rec := httptest.NewRecorder()
+		mounted.ServeHTTP(rec, req)
+
+		if !strings.Contains(rec.Body.String(), `basePath:"/__browse"`) {
+			t.Error("expected basePath:\"/__browse\" in window.DSERVE")
+		}
+		if strings.Contains(uiHTML, "innerHTML") {
+			t.Error("web/ui.html must not use innerHTML")
+		}
+		if !strings.Contains(uiHTML, "try { return localStorage.getItem") {
+			t.Error("web/ui.html must wrap localStorage in try/catch")
+		}
+		for _, line := range strings.Split(uiHTML, "\n") {
+			if strings.Contains(line, "const previewExts") {
+				if strings.Contains(line, "'html'") || strings.Contains(line, "'htm'") {
+					t.Errorf("previewExts must not include html/htm: %s", line)
+				}
+			}
+		}
+	})
 }
 
 func TestBoolStr(t *testing.T) {

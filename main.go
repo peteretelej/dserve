@@ -155,7 +155,7 @@ func Serve(cfg *Config) error {
 	}
 
 	if cfg.WebUI {
-		mux.Handle("/__browse/", http.StripPrefix("/__browse", uiHandler(".", uploadEnabled, cfg.Zip, cfg.Dotfiles)))
+		mux.Handle("/__browse/", http.StripPrefix("/__browse", uiHandler(".", "/__browse", uploadEnabled, cfg.Zip, cfg.Dotfiles)))
 	}
 
 	var fs http.Handler

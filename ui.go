@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -21,18 +22,30 @@ type fileInfo struct {
 	IsDir    bool      `json:"isDir"`
 }
 
-func uiHandler(rootDir string, uploadEnabled, zipEnabled, showDotfiles bool) http.Handler {
-	fileServer := http.FileServer(http.Dir(rootDir))
+func uiHandler(rootDir, basePath string, uploadEnabled, zipEnabled, showDotfiles bool) http.Handler {
+	cleanBase := strings.TrimRight(basePath, "/")
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		urlPath := r.URL.Path
 		if urlPath == "" {
 			urlPath = "/"
 		}
+		if strings.ContainsAny(urlPath, "\\\x00") {
+			http.Error(w, "invalid path", http.StatusBadRequest)
+			return
+		}
 		// Normalize URL path to prevent directory traversal
 		cleanURLPath := path.Clean("/" + urlPath)
+		if !showDotfiles && strings.HasPrefix(cleanURLPath, "/.") {
+			http.Error(w, "access to dotfiles in root directory is forbidden", http.StatusForbidden)
+			return
+		}
 		relPath := strings.TrimPrefix(cleanURLPath, "/")
 		fullPath := filepath.Join(rootDir, filepath.FromSlash(relPath))
+		if !isWithinDir(rootDir, fullPath) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
 
 		info, err := os.Stat(fullPath)
 		if err != nil {
@@ -41,12 +54,27 @@ func uiHandler(rootDir string, uploadEnabled, zipEnabled, showDotfiles bool) htt
 		}
 
 		if !info.IsDir() {
-			fileServer.ServeHTTP(w, r)
+			f, err := os.Open(fullPath)
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			defer f.Close()
+			if ct := lookupMIME(info.Name()); ct != "" {
+				w.Header().Set("Content-Type", ct)
+			}
+			http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 			return
 		}
 
 		if !strings.HasSuffix(r.URL.Path, "/") && r.URL.Path != "" {
-			http.Redirect(w, r, r.URL.Path+"/", http.StatusMovedPermanently)
+			targetPath := cleanBase + cleanURLPath + "/"
+			loc := (&url.URL{Path: targetPath}).EscapedPath()
+			if r.URL.RawQuery != "" {
+				loc += "?" + r.URL.RawQuery
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			http.Redirect(w, r, loc, http.StatusMovedPermanently)
 			return
 		}
 
@@ -57,7 +85,7 @@ func uiHandler(rootDir string, uploadEnabled, zipEnabled, showDotfiles bool) htt
 		}
 
 		isRoot := relPath == "" || relPath == "."
-		var files []fileInfo
+		files := make([]fileInfo, 0, len(entries))
 		for _, e := range entries {
 			if !showDotfiles && isRoot && strings.HasPrefix(e.Name(), ".") {
 				continue
@@ -80,18 +108,17 @@ func uiHandler(rootDir string, uploadEnabled, zipEnabled, showDotfiles bool) htt
 			return
 		}
 
-		displayPath := urlPath
+		displayPath := cleanURLPath
 		if !strings.HasSuffix(displayPath, "/") {
 			displayPath += "/"
-		}
-		if displayPath == "./" {
-			displayPath = "/"
 		}
 
 		filesJSON, _ := json.Marshal(files)
 		pathJSON, _ := json.Marshal(displayPath)
+		basePathJSON, _ := json.Marshal(cleanBase)
 		dataScript := `<script>window.DSERVE={files:` + string(filesJSON) +
 			`,path:` + string(pathJSON) +
+			`,basePath:` + string(basePathJSON) +
 			`,uploadEnabled:` + boolStr(uploadEnabled) +
 			`,zipEnabled:` + boolStr(zipEnabled) + `};</script>`
 

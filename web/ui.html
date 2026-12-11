@@ -97,27 +97,53 @@
   </div>
 
   <script>
-    const D = window.DSERVE || { files: [], path: '/', uploadEnabled: false, zipEnabled: false };
+    const D = window.DSERVE || { files: [], path: '/', basePath: '', uploadEnabled: false, zipEnabled: false };
+    const BASE = (D.basePath || '').replace(/\/+$/, '');
+    const parts = (D.path || '/').split('/').filter(Boolean);
+    const encodedDirPath = '/' + parts.map(encodeURIComponent).join('/') + (parts.length ? '/' : '');
+    const baseDepth = BASE.split('/').filter(Boolean).length;
+    const rootRel = '../'.repeat(parts.length + baseDepth);
+
+    function entryUrl(name, isDir) {
+      return BASE + encodedDirPath + encodeURIComponent(name) + (isDir ? '/' : '');
+    }
+
+    function readStorage(key) {
+      try { return localStorage.getItem(key); } catch (_) { return null; }
+    }
+
+    function writeStorage(key, value) {
+      try { localStorage.setItem(key, value); } catch (_) {}
+    }
 
     // Theme
-    const savedTheme = localStorage.getItem('dserve-theme');
-    const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const savedTheme = readStorage('dserve-theme');
+    const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
     const theme = savedTheme || (prefersDark ? 'dark' : 'light');
     document.documentElement.dataset.theme = theme;
     document.getElementById('theme-toggle').onclick = () => {
       const t = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
       document.documentElement.dataset.theme = t;
-      localStorage.setItem('dserve-theme', t);
+      writeStorage('dserve-theme', t);
     };
 
     // Breadcrumb
     const bc = document.getElementById('breadcrumb');
-    const parts = D.path.split('/').filter(Boolean);
-    let href = '/';
-    bc.innerHTML = '<a href="/">dserve</a>';
-    parts.forEach((p, i) => {
-      href += encodeURIComponent(p) + '/';
-      bc.innerHTML += '<span>/</span><a href="' + href + '">' + escapeHtml(p) + '</a>';
+    bc.replaceChildren();
+    let bcHref = BASE + '/';
+    const rootLink = document.createElement('a');
+    rootLink.setAttribute('href', bcHref);
+    rootLink.textContent = 'dserve';
+    bc.appendChild(rootLink);
+    parts.forEach(p => {
+      bcHref += encodeURIComponent(p) + '/';
+      const sep = document.createElement('span');
+      sep.textContent = '/';
+      const a = document.createElement('a');
+      a.setAttribute('href', bcHref);
+      a.textContent = p;
+      bc.appendChild(sep);
+      bc.appendChild(a);
     });
 
     // File icons
@@ -125,29 +151,27 @@
       dir: '\uD83D\uDCC1', img: '\uD83D\uDDBC\uFE0F', vid: '\uD83C\uDFAC', audio: '\uD83C\uDFB5',
       pdf: '\uD83D\uDCC4', code: '\uD83D\uDCDD', archive: '\uD83D\uDCE6', default: '\uD83D\uDCC4'
     };
+    function getExt(name) {
+      const i = name.lastIndexOf('.');
+      return i > 0 ? name.slice(i + 1).toLowerCase() : '';
+    }
     function getIcon(f) {
       if (f.isDir) return icons.dir;
-      const ext = (f.name.split('.').pop() || '').toLowerCase();
+      const ext = getExt(f.name);
       if (['jpg','jpeg','png','gif','svg','webp','ico','bmp'].includes(ext)) return icons.img;
       if (['mp4','webm','mov','avi','mkv','m4v'].includes(ext)) return icons.vid;
       if (['mp3','wav','ogg','flac','m4a','aac'].includes(ext)) return icons.audio;
       if (ext === 'pdf') return icons.pdf;
       if (['zip','tar','gz','rar','7z','bz2'].includes(ext)) return icons.archive;
-      if (['js','ts','go','py','html','css','json','md','yaml','yml','xml','sh','bash','rb','rs','c','cpp','h','java','kt','swift'].includes(ext)) return icons.code;
+      if (['js','ts','go','py','html','htm','css','json','md','yaml','yml','xml','sh','bash','rb','rs','c','cpp','h','java','kt','swift'].includes(ext)) return icons.code;
       return icons.default;
     }
 
-    function escapeHtml(text) {
-      const div = document.createElement('div');
-      div.textContent = text;
-      return div.innerHTML;
-    }
-
     function formatSize(bytes) {
-      if (bytes === 0) return '-';
+      if (!bytes || bytes <= 0) return '-';
       const k = 1024;
       const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-      const i = Math.floor(Math.log(bytes) / Math.log(k));
+      const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1);
       return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
     }
 
@@ -183,22 +207,42 @@
         }
       });
 
+      list.replaceChildren();
       if (sorted.length === 0) {
-        list.innerHTML = '';
         emptyMsg.classList.remove('hidden');
         return;
       }
       emptyMsg.classList.add('hidden');
 
-      list.innerHTML = sorted.map(f => {
-        const href = D.path + encodeURIComponent(f.name) + (f.isDir ? '/' : '');
-        return '<tr data-name="' + escapeHtml(f.name) + '" data-dir="' + f.isDir + '">' +
-          '<td class="icon">' + getIcon(f) + '</td>' +
-          '<td><a class="name-link" href="' + href + '">' + escapeHtml(f.name) + '</a></td>' +
-          '<td class="size">' + (f.isDir ? '-' : formatSize(f.size)) + '</td>' +
-          '<td class="date">' + formatDate(f.modified) + '</td>' +
-          '</tr>';
-      }).join('');
+      const frag = document.createDocumentFragment();
+      sorted.forEach(f => {
+        const tr = document.createElement('tr');
+        tr.dataset.name = f.name;
+        tr.dataset.dir = String(Boolean(f.isDir));
+
+        const tdIcon = document.createElement('td');
+        tdIcon.className = 'icon';
+        tdIcon.textContent = getIcon(f);
+
+        const tdName = document.createElement('td');
+        const link = document.createElement('a');
+        link.className = 'name-link';
+        link.setAttribute('href', entryUrl(f.name, f.isDir));
+        link.textContent = f.name;
+        tdName.appendChild(link);
+
+        const tdSize = document.createElement('td');
+        tdSize.className = 'size';
+        tdSize.textContent = f.isDir ? '-' : formatSize(f.size);
+
+        const tdDate = document.createElement('td');
+        tdDate.className = 'date';
+        tdDate.textContent = formatDate(f.modified);
+
+        tr.append(tdIcon, tdName, tdSize, tdDate);
+        frag.appendChild(tr);
+      });
+      list.appendChild(frag);
     }
 
     // Sort
@@ -224,11 +268,18 @@
         zone.classList.remove('active');
         const formData = new FormData();
         [...e.dataTransfer.files].forEach(f => formData.append('file', f));
-        zone.innerHTML = '<p>Uploading...</p>';
-        fetch('/__upload?path=' + encodeURIComponent(D.path), { method: 'POST', body: formData })
+        const uploading = document.createElement('p');
+        uploading.textContent = 'Uploading...';
+        zone.replaceChildren(uploading);
+        fetch(rootRel + '__upload?path=' + encodeURIComponent(D.path), { method: 'POST', body: formData })
           .then(r => { if (!r.ok) throw new Error('Upload failed'); return r; })
           .then(() => location.reload())
-          .catch(err => { zone.innerHTML = '<p style="color:red">Upload failed: ' + err.message + '</p>'; });
+          .catch(err => {
+            const p = document.createElement('p');
+            p.style.color = 'red';
+            p.textContent = 'Upload failed: ' + (err && err.message ? err.message : 'unknown error');
+            zone.replaceChildren(p);
+          });
       };
     }
 
@@ -236,38 +287,61 @@
     if (D.zipEnabled) {
       const btn = document.getElementById('zip-btn');
       btn.classList.remove('hidden');
-      btn.onclick = () => { location.href = '/__zip?path=' + encodeURIComponent(D.path); };
+      btn.onclick = () => { location.href = rootRel + '__zip?path=' + encodeURIComponent(D.path); };
     }
 
-    // Preview
-    const previewExts = ['jpg','jpeg','png','gif','svg','webp','ico','bmp','mp4','webm','mp3','wav','ogg','pdf','txt','md','json','js','css','html','xml','yaml','yml','go','py','rs','rb','sh','ts','tsx','jsx'];
+    // Preview (excludes html/htm so clicking HTML files opens the rendered page)
+    const previewExts = ['jpg','jpeg','png','gif','svg','webp','ico','bmp','mp4','webm','mp3','wav','ogg','pdf','txt','md','json','js','css','xml','yaml','yml','go','py','rs','rb','sh','ts','tsx','jsx'];
 
     document.getElementById('file-list').onclick = e => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
       const tr = e.target.closest('tr');
       if (!tr || tr.dataset.dir === 'true') return;
       const name = tr.dataset.name;
-      const ext = (name.split('.').pop() || '').toLowerCase();
+      const ext = getExt(name);
 
       if (!previewExts.includes(ext)) return;
 
       e.preventDefault();
-      const url = D.path + encodeURIComponent(name);
+      const url = entryUrl(name, false);
       const content = document.getElementById('preview-content');
 
       if (['jpg','jpeg','png','gif','svg','webp','ico','bmp'].includes(ext)) {
-        content.innerHTML = '<img src="' + url + '" alt="' + escapeHtml(name) + '">';
+        const img = document.createElement('img');
+        img.setAttribute('src', url);
+        img.setAttribute('alt', name);
+        content.replaceChildren(img);
       } else if (['mp4','webm'].includes(ext)) {
-        content.innerHTML = '<video src="' + url + '" controls autoplay></video>';
+        const video = document.createElement('video');
+        video.setAttribute('src', url);
+        video.controls = true;
+        video.autoplay = true;
+        content.replaceChildren(video);
       } else if (['mp3','wav','ogg'].includes(ext)) {
-        content.innerHTML = '<audio src="' + url + '" controls autoplay></audio>';
+        const audio = document.createElement('audio');
+        audio.setAttribute('src', url);
+        audio.controls = true;
+        audio.autoplay = true;
+        content.replaceChildren(audio);
       } else if (ext === 'pdf') {
-        content.innerHTML = '<iframe src="' + url + '" style="width:80vw;height:80vh;"></iframe>';
+        const iframe = document.createElement('iframe');
+        iframe.setAttribute('src', url);
+        iframe.style.width = '80vw';
+        iframe.style.height = '80vh';
+        content.replaceChildren(iframe);
       } else {
-        fetch(url).then(r => r.text()).then(text => {
-          content.innerHTML = '<pre>' + escapeHtml(text) + '</pre>';
-        }).catch(() => {
-          content.innerHTML = '<p>Failed to load preview</p>';
-        });
+        fetch(url)
+          .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
+          .then(text => {
+            const pre = document.createElement('pre');
+            pre.textContent = text;
+            content.replaceChildren(pre);
+          })
+          .catch(() => {
+            const p = document.createElement('p');
+            p.textContent = 'Failed to load preview';
+            content.replaceChildren(p);
+          });
       }
 
       document.getElementById('preview-modal').classList.add('active');
@@ -283,8 +357,7 @@
 
     function closePreview() {
       document.getElementById('preview-modal').classList.remove('active');
-      const content = document.getElementById('preview-content');
-      content.innerHTML = '';
+      document.getElementById('preview-content').replaceChildren();
     }
 
     render();
