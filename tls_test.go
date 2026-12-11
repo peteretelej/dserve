@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 )
 
 func TestGenerateSelfSignedCert(t *testing.T) {
@@ -37,14 +40,20 @@ func TestGenerateSelfSignedCert(t *testing.T) {
 	}
 
 	foundLocalhost := false
+	foundWildcard := false
 	for _, name := range cert.DNSNames {
 		if name == "localhost" {
 			foundLocalhost = true
-			break
+		}
+		if name == "*.localhost" {
+			foundWildcard = true
 		}
 	}
 	if !foundLocalhost {
 		t.Error("localhost not found in DNS names")
+	}
+	if !foundWildcard {
+		t.Error("*.localhost not found in DNS names")
 	}
 }
 
@@ -61,18 +70,16 @@ func TestCertCanBeLoadedByTLS(t *testing.T) {
 }
 
 func TestSaveCert(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
-	origConfigDir := configDir
-	configDir = func() string { return tmpDir }
-	t.Cleanup(func() { configDir = origConfigDir })
 
 	certPEM, keyPEM, err := generateSelfSignedCert()
 	if err != nil {
 		t.Fatalf("generateSelfSignedCert failed: %v", err)
 	}
 
-	if err := saveCert(certPEM, keyPEM); err != nil {
-		t.Fatalf("saveCert failed: %v", err)
+	if err := saveCertTo(tmpDir, certPEM, keyPEM); err != nil {
+		t.Fatalf("saveCertTo failed: %v", err)
 	}
 
 	certPath := filepath.Join(tmpDir, "cert.pem")
@@ -85,29 +92,52 @@ func TestSaveCert(t *testing.T) {
 		t.Errorf("key.pem not created: %v", err)
 	}
 
-	keyInfo, _ := os.Stat(keyPath)
-	if keyInfo.Mode().Perm() != 0600 {
-		t.Errorf("key.pem has wrong permissions: %v", keyInfo.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		keyInfo, _ := os.Stat(keyPath)
+		if keyInfo.Mode().Perm() != 0600 {
+			t.Errorf("key.pem has wrong permissions: %v", keyInfo.Mode().Perm())
+		}
 	}
 }
 
-func TestCertExists(t *testing.T) {
+func TestCertValid(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
-	certPath := filepath.Join(tmpDir, "cert.pem")
-	keyPath := filepath.Join(tmpDir, "key.pem")
+	certPath, keyPath := certPathsIn(tmpDir)
 
-	if certExists(certPath, keyPath) {
-		t.Error("certExists returned true for non-existent files")
+	if certValid(certPath, keyPath) {
+		t.Error("certValid returned true for non-existent files")
 	}
 
 	_ = os.WriteFile(certPath, []byte("cert"), 0644)
-	if certExists(certPath, keyPath) {
-		t.Error("certExists returned true when only cert exists")
+	_ = os.WriteFile(keyPath, []byte("key"), 0600)
+	if certValid(certPath, keyPath) {
+		t.Error("certValid returned true for invalid PEM")
 	}
 
-	_ = os.WriteFile(keyPath, []byte("key"), 0600)
-	if !certExists(certPath, keyPath) {
-		t.Error("certExists returned false when both files exist")
+	expiredCert, expiredKey, err := generateSelfSignedCertForWindow(
+		time.Now().Add(-48*time.Hour),
+		time.Now().Add(-24*time.Hour),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveCertTo(tmpDir, expiredCert, expiredKey); err != nil {
+		t.Fatal(err)
+	}
+	if certValid(certPath, keyPath) {
+		t.Error("certValid returned true for expired certificate")
+	}
+
+	validCert, validKey, err := generateSelfSignedCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveCertTo(tmpDir, validCert, validKey); err != nil {
+		t.Fatal(err)
+	}
+	if !certValid(certPath, keyPath) {
+		t.Error("certValid returned false for valid certificate")
 	}
 }
 
@@ -124,49 +154,80 @@ func TestGetLocalIPs(t *testing.T) {
 }
 
 func TestLoadOrGenerateCert(t *testing.T) {
-	tmpDir := t.TempDir()
-	origConfigDir := configDir
-	configDir = func() string { return tmpDir }
-	t.Cleanup(func() { configDir = origConfigDir })
+	t.Parallel()
 
 	t.Run("generates new cert when none exists", func(t *testing.T) {
-		certPath, keyPath, err := loadOrGenerateCert()
+		t.Parallel()
+		tmpDir := t.TempDir()
+		certPath, keyPath, err := loadOrGenerateCertIn(tmpDir)
 		if err != nil {
-			t.Fatalf("loadOrGenerateCert failed: %v", err)
+			t.Fatalf("loadOrGenerateCertIn failed: %v", err)
 		}
 
 		if certPath == "" || keyPath == "" {
 			t.Error("expected non-empty cert and key paths")
 		}
-
-		if _, err := os.Stat(certPath); err != nil {
-			t.Errorf("cert file not created: %v", err)
-		}
-		if _, err := os.Stat(keyPath); err != nil {
-			t.Errorf("key file not created: %v", err)
+		if !certValid(certPath, keyPath) {
+			t.Error("generated cert is invalid")
 		}
 	})
 
-	t.Run("reuses existing cert", func(t *testing.T) {
-		certPath1, keyPath1, _ := loadOrGenerateCert()
-		certPath2, keyPath2, err := loadOrGenerateCert()
+	t.Run("reuses existing valid cert", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		certPath1, keyPath1, err := loadOrGenerateCertIn(tmpDir)
 		if err != nil {
-			t.Fatalf("loadOrGenerateCert failed: %v", err)
+			t.Fatal(err)
 		}
+		firstBytes, _ := os.ReadFile(certPath1)
+
+		certPath2, keyPath2, err := loadOrGenerateCertIn(tmpDir)
+		if err != nil {
+			t.Fatalf("loadOrGenerateCertIn failed: %v", err)
+		}
+		secondBytes, _ := os.ReadFile(certPath2)
 
 		if certPath1 != certPath2 || keyPath1 != keyPath2 {
 			t.Error("expected same paths for existing cert")
+		}
+		if !bytes.Equal(firstBytes, secondBytes) {
+			t.Error("expected existing valid cert to be reused")
+		}
+	})
+
+	t.Run("regenerates expired cert", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		expiredCert, expiredKey, err := generateSelfSignedCertForWindow(
+			time.Now().Add(-48*time.Hour),
+			time.Now().Add(-24*time.Hour),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := saveCertTo(tmpDir, expiredCert, expiredKey); err != nil {
+			t.Fatal(err)
+		}
+
+		certPath, keyPath, err := loadOrGenerateCertIn(tmpDir)
+		if err != nil {
+			t.Fatalf("loadOrGenerateCertIn failed: %v", err)
+		}
+		if !certValid(certPath, keyPath) {
+			t.Error("expected regenerated cert to be valid")
+		}
+		newBytes, _ := os.ReadFile(certPath)
+		if bytes.Equal(expiredCert, newBytes) {
+			t.Error("expected expired cert to be replaced")
 		}
 	})
 }
 
 func TestCertPaths(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
-	origConfigDir := configDir
-	configDir = func() string { return tmpDir }
-	t.Cleanup(func() { configDir = origConfigDir })
 
-	certPath, keyPath := certPaths()
+	certPath, keyPath := certPathsIn(tmpDir)
 	if certPath != filepath.Join(tmpDir, "cert.pem") {
 		t.Errorf("unexpected cert path: %s", certPath)
 	}

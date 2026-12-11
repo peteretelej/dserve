@@ -12,6 +12,8 @@ var compressibleTypes = []string{
 	"text/",
 	"application/javascript",
 	"application/json",
+	"application/manifest+json",
+	"application/wasm",
 	"application/xml",
 	"application/xhtml+xml",
 	"image/svg+xml",
@@ -30,6 +32,20 @@ type gzipResponseWriter struct {
 	skipGzip    bool
 }
 
+func (w *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *gzipResponseWriter) Flush() {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if !w.skipGzip {
+		_ = w.gw.Flush()
+	}
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
+}
+
 func (w *gzipResponseWriter) WriteHeader(code int) {
 	if w.wroteHeader {
 		return
@@ -37,7 +53,13 @@ func (w *gzipResponseWriter) WriteHeader(code int) {
 	w.wroteHeader = true
 
 	ct := w.Header().Get("Content-Type")
-	if ct == "" || !shouldCompress(ct) {
+	if code == http.StatusNoContent ||
+		code == http.StatusNotModified ||
+		(code >= 100 && code < 200) ||
+		w.Header().Get("Content-Encoding") != "" ||
+		w.Header().Get("Content-Length") == "0" ||
+		ct == "" ||
+		!shouldCompress(ct) {
 		w.skipGzip = true
 	}
 
@@ -52,6 +74,9 @@ func (w *gzipResponseWriter) WriteHeader(code int) {
 
 func (w *gzipResponseWriter) Write(b []byte) (int, error) {
 	if !w.wroteHeader {
+		if w.Header().Get("Content-Type") == "" {
+			w.Header().Set("Content-Type", http.DetectContentType(b))
+		}
 		w.WriteHeader(http.StatusOK)
 	}
 
@@ -63,8 +88,8 @@ func (w *gzipResponseWriter) Write(b []byte) (int, error) {
 
 func gzipMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Skip compression for Range requests (needed for video seeking, resumable downloads)
-		if r.Header.Get("Range") != "" {
+		// Skip compression for HEAD or Range requests (needed for video seeking, resumable downloads)
+		if r.Method == http.MethodHead || r.Header.Get("Range") != "" {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -80,9 +105,10 @@ func gzipMiddleware(next http.Handler) http.Handler {
 		gzw := &gzipResponseWriter{ResponseWriter: w, gw: gz}
 		next.ServeHTTP(gzw, r)
 
-		if !gzw.skipGzip {
-			gz.Close()
+		if gzw.wroteHeader && !gzw.skipGzip {
+			_ = gz.Close()
 		}
+		gz.Reset(io.Discard)
 		gzipWriterPool.Put(gz)
 	})
 }

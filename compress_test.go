@@ -7,7 +7,18 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
+
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadlineSet bool
+}
+
+func (d *deadlineRecorder) SetWriteDeadline(time.Time) error {
+	d.deadlineSet = true
+	return nil
+}
 
 func TestShouldCompress(t *testing.T) {
 	tests := []struct {
@@ -21,6 +32,8 @@ func TestShouldCompress(t *testing.T) {
 		{"text/xml", true},
 		{"application/javascript", true},
 		{"application/json", true},
+		{"application/manifest+json; charset=utf-8", true},
+		{"application/wasm", true},
 		{"application/xml", true},
 		{"application/xhtml+xml", true},
 		{"image/svg+xml", true},
@@ -116,6 +129,118 @@ func TestGzipMiddlewareSkipsNonCompressible(t *testing.T) {
 	if rec.Header().Get("Content-Encoding") == "gzip" {
 		t.Error("should not compress image/png")
 	}
+}
+
+func TestGzipEmptyBodyAndUnwrap(t *testing.T) {
+	t.Parallel()
+
+	t.Run("no stray gzip bytes when handler writes nothing", func(t *testing.T) {
+		t.Parallel()
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+		wrapped := gzipMiddleware(handler)
+
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		wrapped.ServeHTTP(rec, req)
+
+		if rec.Body.Len() != 0 {
+			t.Errorf("expected empty body, got %d stray bytes", rec.Body.Len())
+		}
+		if rec.Header().Get("Content-Encoding") != "" {
+			t.Errorf("unexpected Content-Encoding: %q", rec.Header().Get("Content-Encoding"))
+		}
+	})
+
+	t.Run("no stray gzip bytes on 304 Not Modified", func(t *testing.T) {
+		t.Parallel()
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusNotModified)
+		})
+		wrapped := gzipMiddleware(handler)
+
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		wrapped.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusNotModified {
+			t.Errorf("got status %d, want 304", rec.Code)
+		}
+		if rec.Body.Len() != 0 {
+			t.Errorf("expected empty body on 304, got %d bytes", rec.Body.Len())
+		}
+		if rec.Header().Get("Content-Encoding") != "" {
+			t.Errorf("unexpected Content-Encoding on 304: %q", rec.Header().Get("Content-Encoding"))
+		}
+	})
+
+	t.Run("no stray gzip bytes on HEAD", func(t *testing.T) {
+		t.Parallel()
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusOK)
+		})
+		wrapped := gzipMiddleware(handler)
+
+		req := httptest.NewRequest(http.MethodHead, "/", nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		wrapped.ServeHTTP(rec, req)
+
+		if rec.Body.Len() != 0 {
+			t.Errorf("expected empty body on HEAD, got %d bytes", rec.Body.Len())
+		}
+	})
+
+	t.Run("supports ResponseController via Unwrap", func(t *testing.T) {
+		t.Parallel()
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rc := http.NewResponseController(w)
+			if err := rc.SetWriteDeadline(time.Time{}); err != nil {
+				t.Errorf("ResponseController.SetWriteDeadline failed through Unwrap: %v", err)
+			}
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("ok"))
+		})
+		wrapped := gzipMiddleware(handler)
+
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		rec := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		wrapped.ServeHTTP(rec, req)
+
+		if !rec.deadlineSet {
+			t.Error("expected SetWriteDeadline to reach underlying ResponseWriter via Unwrap")
+		}
+	})
+
+	t.Run("Flush before Write keeps headers and body encoding consistent", func(t *testing.T) {
+		t.Parallel()
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rc := http.NewResponseController(w)
+			_ = rc.Flush()
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("plain body"))
+		})
+		wrapped := gzipMiddleware(handler)
+
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		wrapped.ServeHTTP(rec, req)
+
+		if !rec.Flushed {
+			t.Error("expected underlying ResponseRecorder to be flushed")
+		}
+		if rec.Result().Header.Get("Content-Encoding") != "" {
+			t.Errorf("expected uncompressed response after pre-header Flush, got Content-Encoding=%q", rec.Result().Header.Get("Content-Encoding"))
+		}
+		if rec.Body.String() != "plain body" {
+			t.Errorf("expected plain uncompressed body, got %q", rec.Body.String())
+		}
+	})
 }
 
 func TestGzipResponseWriter(t *testing.T) {
