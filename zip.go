@@ -30,7 +30,16 @@ func zipHandler(rootDir string, allowDotfiles bool) http.Handler {
 			return
 		}
 		relPath := strings.TrimPrefix(cleanURLPath, "/")
-		fullPath := filepath.Join(rootDir, filepath.FromSlash(relPath))
+		localPath := relPath
+		if localPath == "" {
+			localPath = "."
+		}
+		localPath, err := filepath.Localize(localPath)
+		if err != nil {
+			http.Error(w, "invalid path", http.StatusBadRequest)
+			return
+		}
+		fullPath := filepath.Join(rootDir, localPath)
 
 		absRoot, err := filepath.Abs(rootDir)
 		if err != nil {
@@ -117,7 +126,7 @@ func zipDirectory(w io.Writer, dir string, root string, allowDotfiles bool) erro
 			if !allowDotfiles {
 				relToRoot, _ := filepath.Rel(root, p)
 				base := filepath.Base(p)
-				if base != "." && strings.HasPrefix(base, ".") && filepath.Dir(relToRoot) == "." {
+				if relToRoot != "." && strings.HasPrefix(base, ".") && filepath.Dir(relToRoot) == "." {
 					return filepath.SkipDir
 				}
 			}

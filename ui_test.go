@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -275,6 +276,22 @@ func TestUIHandlerPrefixAndSecurity(t *testing.T) {
 			}
 			if strings.Contains(rec.Body.String(), "parent-secret") {
 				t.Errorf("GET %s leaked parent directory", target)
+			}
+		}
+	})
+
+	t.Run("blocks Windows ADS and reserved device paths via filepath.Localize", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS != "windows" {
+			t.Skip("Windows-specific ADS and device path checks")
+		}
+		for _, target := range []string{"/__browse/index.html:Zone.Identifier", "/__browse/CONIN$", "/__browse/NUL"} {
+			req := httptest.NewRequest(http.MethodGet, target, nil)
+			rec := httptest.NewRecorder()
+			mounted.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("GET %s: got %d, want 400", target, rec.Code)
 			}
 		}
 	})

@@ -27,7 +27,12 @@ func spaMiddleware(next http.Handler, rootDir, indexFile string, allowDotfiles b
 			return
 		}
 
-		target := filepath.Join(rootDir, filepath.FromSlash(relPath))
+		localPath, err := filepath.Localize(relPath)
+		if err != nil {
+			http.Error(w, "invalid path", http.StatusBadRequest)
+			return
+		}
+		target := filepath.Join(rootDir, localPath)
 		if !isWithinDir(rootDir, target) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
@@ -44,7 +49,12 @@ func spaMiddleware(next http.Handler, rootDir, indexFile string, allowDotfiles b
 				http.NotFound(w, r)
 				return
 			}
-			fallback := filepath.Join(rootDir, filepath.FromSlash(cleanIndex))
+			localIndex, locErr := filepath.Localize(cleanIndex)
+			if locErr != nil {
+				http.Error(w, "invalid path", http.StatusBadRequest)
+				return
+			}
+			fallback := filepath.Join(rootDir, localIndex)
 			if !isWithinDir(rootDir, fallback) {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return

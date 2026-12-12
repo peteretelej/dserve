@@ -177,6 +177,40 @@ func TestZipSanitizesContentDisposition(t *testing.T) {
 	}
 }
 
+func TestZipDotPrefixedRootDir(t *testing.T) {
+	t.Parallel()
+
+	dotRoot := filepath.Join(t.TempDir(), ".site")
+	if err := os.MkdirAll(dotRoot, 0755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dotRoot, "hello.txt"), []byte("hi"), 0644)
+	_ = os.WriteFile(filepath.Join(dotRoot, ".env"), []byte("secret"), 0644)
+
+	handler := zipHandler(dotRoot, false)
+	req := httptest.NewRequest(http.MethodGet, "/__zip", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got status %d, want 200", rec.Code)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(rec.Body.Bytes()), int64(rec.Body.Len()))
+	if err != nil {
+		t.Fatalf("failed to open zip: %v", err)
+	}
+	names := make(map[string]bool)
+	for _, f := range zr.File {
+		names[f.Name] = true
+	}
+	if !names["hello.txt"] {
+		t.Errorf("expected hello.txt in zip of dot-prefixed root, got %v", names)
+	}
+	if names[".env"] {
+		t.Errorf("root dotfile .env should still be excluded, got %v", names)
+	}
+}
+
 func TestZipDirectoryContents(t *testing.T) {
 	tmpDir := t.TempDir()
 

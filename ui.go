@@ -41,7 +41,16 @@ func uiHandler(rootDir, basePath string, uploadEnabled, zipEnabled, showDotfiles
 			return
 		}
 		relPath := strings.TrimPrefix(cleanURLPath, "/")
-		fullPath := filepath.Join(rootDir, filepath.FromSlash(relPath))
+		localPath := relPath
+		if localPath == "" {
+			localPath = "."
+		}
+		localPath, err := filepath.Localize(localPath)
+		if err != nil {
+			http.Error(w, "invalid path", http.StatusBadRequest)
+			return
+		}
+		fullPath := filepath.Join(rootDir, localPath)
 		if !isWithinDir(rootDir, fullPath) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return

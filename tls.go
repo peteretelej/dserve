@@ -16,14 +16,14 @@ import (
 	"time"
 )
 
-func defaultCertDir() string {
+func defaultCertDir() (string, error) {
 	dir, err := os.UserConfigDir()
 	if err != nil || dir == "" {
-		// Fall back to OS temp dir rather than ./.dserve so private keys are never
-		// written inside the served directory.
-		return filepath.Join(os.TempDir(), "dserve")
+		// Create a private per-process temp dir rather than ./.dserve or a
+		// predictable shared /tmp/dserve path.
+		return os.MkdirTemp("", "dserve-tls-*")
 	}
-	return filepath.Join(dir, "dserve")
+	return filepath.Join(dir, "dserve"), nil
 }
 
 func certPathsIn(dir string) (string, string) {
@@ -31,7 +31,11 @@ func certPathsIn(dir string) (string, string) {
 }
 
 func loadOrGenerateCert() (string, string, error) {
-	return loadOrGenerateCertIn(defaultCertDir())
+	dir, err := defaultCertDir()
+	if err != nil {
+		return "", "", err
+	}
+	return loadOrGenerateCertIn(dir)
 }
 
 func loadOrGenerateCertIn(dir string) (string, string, error) {
