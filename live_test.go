@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -97,6 +99,58 @@ func TestSSEEndpoint(t *testing.T) {
 	}
 }
 
+func TestSSEClearsWriteTimeout(t *testing.T) {
+	t.Parallel()
+
+	lr, err := NewLiveReload("*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lr.Close()
+
+	srv := httptest.NewUnstartedServer(lr)
+	srv.Config.WriteTimeout = 80 * time.Millisecond
+	srv.Start()
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/__livereload", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("SSE connect failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	reader := bufio.NewReader(resp.Body)
+	line, err := reader.ReadString('\n')
+	if err != nil || !strings.Contains(line, ": connected") {
+		t.Fatalf("expected initial connected comment, got (%q, %v)", line, err)
+	}
+
+	time.Sleep(150 * time.Millisecond)
+	lr.Notify()
+
+	found := false
+	for i := 0; i < 5; i++ {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("SSE read failed after WriteTimeout elapsed: %v", err)
+		}
+		if strings.TrimSpace(line) == "data: reload" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Error("did not receive reload event after WriteTimeout elapsed")
+	}
+}
+
 func TestScriptInjection(t *testing.T) {
 	lr, err := NewLiveReload("*")
 	if err != nil {
@@ -122,6 +176,70 @@ func TestScriptInjection(t *testing.T) {
 	}
 	if !strings.Contains(body, "</body></html>") {
 		t.Error("expected closing tags to be preserved")
+	}
+}
+
+func TestScriptInjectionExtensionlessAndConcurrent(t *testing.T) {
+	t.Parallel()
+
+	lr, err := NewLiveReload("*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lr.Close()
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html><body>hello</body></html>"))
+	})
+	wrapped := liveReloadMiddleware(handler, lr)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/app/users/123", nil)
+			rec := httptest.NewRecorder()
+			wrapped.ServeHTTP(rec, req)
+			if !strings.Contains(rec.Body.String(), "EventSource") {
+				t.Error("missing injected script on SPA route")
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestScriptInjectionBufferCap(t *testing.T) {
+	t.Parallel()
+
+	lr, err := NewLiveReload("*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lr.Close()
+
+	largeHTML := "<html><body>" + strings.Repeat("a", 256) + "</body></html>"
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(largeHTML[:50]))
+		_, _ = w.Write([]byte(largeHTML[50:]))
+	})
+
+	wrapped := liveReloadMiddlewareWithLimit(handler, lr, 64)
+
+	req := httptest.NewRequest(http.MethodGet, "/big.html", nil)
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got status %d, want 200", rec.Code)
+	}
+	if rec.Body.String() != largeHTML {
+		t.Errorf("oversized HTML altered or truncated: got len %d, want %d", rec.Body.Len(), len(largeHTML))
+	}
+	if strings.Contains(rec.Body.String(), "EventSource") {
+		t.Error("oversized HTML exceeding cap should stream without injection")
 	}
 }
 
@@ -187,6 +305,72 @@ func TestFileWatcher(t *testing.T) {
 	case <-notified:
 	case <-time.After(500 * time.Millisecond):
 		t.Error("expected notification for file change, timed out")
+	}
+}
+
+func TestFileWatcherDotPrefixedRoot(t *testing.T) {
+	t.Parallel()
+
+	dotRoot := filepath.Join(t.TempDir(), ".site")
+	if err := os.MkdirAll(filepath.Join(dotRoot, ".git"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	lr, err := NewLiveReload("*.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lr.Close()
+
+	if err := lr.Watch(dotRoot); err != nil {
+		t.Fatal(err)
+	}
+	lr.Start()
+
+	notified := make(chan struct{}, 1)
+	ch := make(chan struct{}, 1)
+	lr.mu.Lock()
+	lr.clients[ch] = true
+	lr.mu.Unlock()
+
+	go func() {
+		<-ch
+		notified <- struct{}{}
+	}()
+
+	if err := os.WriteFile(filepath.Join(dotRoot, "index.html"), []byte("<html></html>"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-notified:
+	case <-time.After(1 * time.Second):
+		t.Error("expected notification for dot-prefixed root dir, timed out")
+	}
+}
+
+func TestCloseStopsDebouncer(t *testing.T) {
+	t.Parallel()
+
+	lr, err := NewLiveReload("*")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ch := make(chan struct{}, 1)
+	lr.mu.Lock()
+	lr.clients[ch] = true
+	lr.mu.Unlock()
+
+	lr.notifyDebounced()
+	if err := lr.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-ch:
+		t.Error("debouncer fired after Close()")
+	case <-time.After(200 * time.Millisecond):
 	}
 }
 

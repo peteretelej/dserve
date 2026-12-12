@@ -1,90 +1,209 @@
 package main
 
 import (
+	"crypto/subtle"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"path"
 	"strings"
 	"time"
 )
 
-var (
-	dir       = flag.String("dir", "./", "directory to serve")
-	port      = flag.Int("port", 9011, "port to serve on")
-	local     = flag.Bool("local", false, "serve on localhost only")
-	basicauth = flag.String("basicauth", "", "basic auth credentials (user:pass)")
-	timeout   = flag.Duration("timeout", time.Minute*3, "server timeout")
+type optStringFlag struct {
+	defaultVal string
+	val        string
+	set        bool
+}
 
-	tlsEnabled = flag.Bool("tls", false, "enable HTTPS")
-	certFile   = flag.String("tls-cert", "", "TLS certificate file")
-	keyFile    = flag.String("tls-key", "", "TLS key file")
+func (f *optStringFlag) String() string { return f.val }
 
-	compress = flag.Bool("compress", false, "enable gzip compression")
-	spa      = flag.String("spa", "", "enable SPA mode with fallback file (default: index.html if flag present)")
-	live     = flag.String("live", "", "enable live reload with watch pattern (default: * if flag present)")
-	upload   = flag.Bool("upload", false, "enable file uploads")
-	uploadDir = flag.String("upload-dir", "", "upload destination directory")
-	maxSize  = flag.String("max-size", "100MB", "maximum upload size")
-	zipDl    = flag.Bool("zip", false, "enable directory download as zip")
-	webUI    = flag.Bool("webui", false, "enable web UI for directory listing")
-	dotfiles = flag.Bool("dotfiles", false, "show and allow access to dotfiles (use with caution)")
-)
+func (f *optStringFlag) IsBoolFlag() bool { return true }
+
+func (f *optStringFlag) Set(s string) error {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "true":
+		f.set = true
+		f.val = f.defaultVal
+	case "false":
+		f.set = false
+		f.val = ""
+	default:
+		f.set = true
+		f.val = s
+	}
+	return nil
+}
+
+type cliOptions struct {
+	dir       string
+	port      int
+	local     bool
+	basicauth string
+	timeout   time.Duration
+
+	tlsEnabled bool
+	certFile   string
+	keyFile    string
+
+	compress  bool
+	spa       optStringFlag
+	live      optStringFlag
+	upload    bool
+	uploadDir string
+	maxSize   string
+	zipDl     bool
+	webUI     bool
+	dotfiles  bool
+}
+
+func parseFlags(args []string) (*cliOptions, error) {
+	opts := &cliOptions{
+		spa:  optStringFlag{defaultVal: "index.html"},
+		live: optStringFlag{defaultVal: "*"},
+	}
+
+	fs := flag.NewFlagSet("dserve", flag.ContinueOnError)
+	fs.StringVar(&opts.dir, "dir", "./", "directory to serve")
+	fs.IntVar(&opts.port, "port", 9011, "port to serve on")
+	fs.BoolVar(&opts.local, "local", false, "serve on localhost only")
+	fs.StringVar(&opts.basicauth, "basicauth", "", "basic auth credentials (user:pass)")
+	fs.DurationVar(&opts.timeout, "timeout", time.Minute*3, "server timeout")
+
+	fs.BoolVar(&opts.tlsEnabled, "tls", false, "enable HTTPS")
+	fs.StringVar(&opts.certFile, "tls-cert", "", "TLS certificate file")
+	fs.StringVar(&opts.keyFile, "tls-key", "", "TLS key file")
+
+	fs.BoolVar(&opts.compress, "compress", false, "enable gzip compression")
+	fs.Var(&opts.spa, "spa", "enable SPA mode with fallback file (default: index.html if flag present)")
+	fs.Var(&opts.live, "live", "enable live reload with watch pattern (default: * if flag present)")
+	fs.BoolVar(&opts.upload, "upload", false, "enable file uploads")
+	fs.StringVar(&opts.uploadDir, "upload-dir", "", "upload destination directory")
+	fs.StringVar(&opts.maxSize, "max-size", "100MB", "maximum upload size")
+	fs.BoolVar(&opts.zipDl, "zip", false, "enable directory download as zip")
+	fs.BoolVar(&opts.webUI, "webui", false, "enable web UI for directory listing")
+	fs.BoolVar(&opts.dotfiles, "dotfiles", false, "show and allow access to dotfiles (use with caution)")
+
+	if err := fs.Parse(normalizeOptionalValueArgs(args)); err != nil {
+		return nil, err
+	}
+	return opts, nil
+}
+
+// normalizeOptionalValueArgs folds space-separated values after --spa/--live
+// into --flag=value form so IsBoolFlag supports both bare flags and legacy
+// space-separated values without dropping trailing flags.
+func normalizeOptionalValueArgs(args []string) []string {
+	valueFlags := map[string]bool{
+		"dir":        true,
+		"port":       true,
+		"basicauth":  true,
+		"timeout":    true,
+		"tls-cert":   true,
+		"tls-key":    true,
+		"upload-dir": true,
+		"max-size":   true,
+	}
+
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" || strings.Contains(arg, "=") {
+			out = append(out, arg)
+			continue
+		}
+
+		name := strings.TrimPrefix(arg, "--")
+		if name == arg {
+			name = strings.TrimPrefix(arg, "-")
+		}
+
+		if valueFlags[name] {
+			out = append(out, arg)
+			if i+1 < len(args) {
+				i++
+				out = append(out, args[i])
+			}
+			continue
+		}
+
+		if (name == "spa" || name == "live") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			out = append(out, arg+"="+args[i+1])
+			i++
+			continue
+		}
+
+		out = append(out, arg)
+	}
+	return out
+}
 
 func main() {
-	flag.Parse()
+	opts, err := parseFlags(os.Args[1:])
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		os.Exit(2)
+	}
 	log.SetPrefix("dserve: ")
 
-	if err := os.Chdir(*dir); err != nil {
+	dirInfo, err := os.Stat(opts.dir)
+	if err != nil {
 		log.Fatal(err)
+	}
+	if !dirInfo.IsDir() {
+		log.Fatalf("%s is not a directory", opts.dir)
 	}
 
 	var addr string
-	if *local {
+	if opts.local {
 		addr = "localhost"
 	}
 
-	if err := authInit(*basicauth); err != nil {
+	authCreds, err := parseBasicAuth(opts.basicauth)
+	if err != nil {
 		fmt.Println(err)
 		os.Exit(1)
 	}
 
 	cfg := &Config{
-		Addr:     fmt.Sprintf("%s:%d", addr, *port),
-		Timeout:  *timeout,
-		Compress: *compress,
-		Zip:      *zipDl,
-		WebUI:    *webUI,
-		Dotfiles: *dotfiles,
+		Dir:      opts.dir,
+		Addr:     fmt.Sprintf("%s:%d", addr, opts.port),
+		Timeout:  opts.timeout,
+		Auth:     authCreds,
+		Compress: opts.compress,
+		Zip:      opts.zipDl,
+		WebUI:    opts.webUI,
+		Dotfiles: opts.dotfiles,
 	}
 
 	if cfg.Dotfiles {
 		log.Println("WARNING: dotfiles are visible and accessible - ensure no sensitive files are exposed")
 	}
 
-	if *tlsEnabled {
-		cfg.TLS = &TLSConfig{Cert: *certFile, Key: *keyFile}
+	if opts.tlsEnabled {
+		cfg.TLS = &TLSConfig{Cert: opts.certFile, Key: opts.keyFile}
 	}
 
-	if isFlagSet("spa") {
-		cfg.SPA = *spa
-		if cfg.SPA == "" {
-			cfg.SPA = "index.html"
-		}
+	if opts.spa.set {
+		cfg.SPA = opts.spa.val
 	}
 
-	if isFlagSet("live") {
-		pattern := *live
-		if pattern == "" {
-			pattern = "*"
-		}
-		lr, err := NewLiveReload(pattern)
+	if opts.live.set {
+		lr, err := NewLiveReload(opts.live.val)
 		if err != nil {
 			log.Fatalf("Failed to initialize live reload: %v", err)
 		}
-		if err := lr.Watch("."); err != nil {
+		if err := lr.Watch(cfg.Dir); err != nil {
+			_ = lr.Close()
 			log.Fatalf("Failed to watch directory: %v", err)
 		}
 		lr.Start()
@@ -92,14 +211,14 @@ func main() {
 		cfg.LiveReload = lr
 	}
 
-	if *upload {
-		maxBytes, err := parseSize(*maxSize)
+	if opts.upload {
+		maxBytes, err := parseSize(opts.maxSize)
 		if err != nil {
 			log.Fatalf("invalid max-size: %v", err)
 		}
-		dest := *uploadDir
+		dest := opts.uploadDir
 		if dest == "" {
-			dest = "."
+			dest = cfg.Dir
 		}
 		cfg.Upload = &UploadConfig{Dir: dest, MaxBytes: maxBytes}
 	}
@@ -109,15 +228,20 @@ func main() {
 		protocol = "https"
 	}
 	displayAddr := cfg.Addr
-	if displayAddr[0] == ':' {
+	allInterfaces := strings.HasPrefix(displayAddr, ":")
+	if allInterfaces {
 		displayAddr = "localhost" + displayAddr
 	}
-	fmt.Printf("Serving %s at %s://%s\n", *dir, protocol, displayAddr)
+	if allInterfaces {
+		fmt.Printf("Serving %s at %s://%s (all network interfaces; use -local for localhost only)\n", opts.dir, protocol, displayAddr)
+	} else {
+		fmt.Printf("Serving %s at %s://%s\n", opts.dir, protocol, displayAddr)
+	}
 	if cfg.LiveReload != nil {
-		fmt.Printf("Live reload enabled, watching: %s\n", *live)
+		fmt.Printf("Live reload enabled, watching: %s\n", opts.live.val)
 	}
 	if cfg.Upload != nil {
-		fmt.Printf("Uploads enabled (max: %s, dest: %s)\n", *maxSize, cfg.Upload.Dir)
+		fmt.Printf("Uploads enabled (max: %s, dest: %s)\n", opts.maxSize, cfg.Upload.Dir)
 	}
 	if cfg.WebUI {
 		fmt.Printf("Browse files: %s://%s/__browse/\n", protocol, displayAddr)
@@ -128,17 +252,12 @@ func main() {
 	}
 }
 
-func isFlagSet(name string) bool {
-	found := false
-	flag.Visit(func(f *flag.Flag) {
-		if f.Name == name {
-			found = true
-		}
-	})
-	return found
-}
+func newHandler(cfg *Config) http.Handler {
+	rootDir := cfg.Dir
+	if rootDir == "" {
+		rootDir = "."
+	}
 
-func Serve(cfg *Config) error {
 	mux := http.NewServeMux()
 
 	if cfg.LiveReload != nil {
@@ -151,41 +270,52 @@ func Serve(cfg *Config) error {
 	}
 
 	if cfg.Zip {
-		mux.Handle("/__zip", zipHandler("."))
+		mux.Handle("/__zip", zipHandler(rootDir, cfg.Dotfiles))
 	}
 
 	if cfg.WebUI {
-		mux.Handle("/__browse/", http.StripPrefix("/__browse", uiHandler(".", uploadEnabled, cfg.Zip, cfg.Dotfiles)))
+		browseHandler := http.StripPrefix("/__browse", uiHandler(rootDir, "/__browse", uploadEnabled, cfg.Zip, cfg.Dotfiles))
+		if cfg.LiveReload != nil {
+			browseHandler = liveReloadMiddleware(browseHandler, cfg.LiveReload)
+		}
+		mux.Handle("/__browse/", browseHandler)
 	}
 
-	var fs http.Handler
+	var fsHandler http.Handler
 	if cfg.Dotfiles {
-		fs = http.FileServer(http.Dir("."))
+		fsHandler = http.FileServer(http.Dir(rootDir))
 	} else {
-		fs = hideRootDotfiles(http.FileServer(dotfileHidingFS{http.Dir(".")}))
+		fsHandler = hideRootDotfiles(http.FileServer(dotfileHidingFS{http.Dir(rootDir)}))
 	}
 
-	if creds != nil {
-		fs = BASICAUTH(fs)
-	}
-
-	if cfg.Compress {
-		fs = gzipMiddleware(fs)
-	}
-
+	// Static chain from innermost to outermost:
+	// fileServer -> spaMiddleware -> liveReloadMiddleware -> gzipMiddleware.
 	if cfg.SPA != "" {
-		fs = spaMiddleware(fs, cfg.SPA)
+		fsHandler = spaMiddleware(fsHandler, rootDir, cfg.SPA, cfg.Dotfiles)
 	}
 
 	if cfg.LiveReload != nil {
-		fs = liveReloadMiddleware(fs, cfg.LiveReload)
+		fsHandler = liveReloadMiddleware(fsHandler, cfg.LiveReload)
 	}
 
-	mux.Handle("/", fs)
+	if cfg.Compress {
+		fsHandler = gzipMiddleware(fsHandler)
+	}
 
+	mux.Handle("/", fsHandler)
+
+	// BasicAuth wraps the entire mux so every endpoint requires authentication.
+	var handler http.Handler = mux
+	if cfg.Auth != nil {
+		handler = basicAuthMiddleware(handler, cfg.Auth)
+	}
+	return handler
+}
+
+func Serve(cfg *Config) error {
 	svr := &http.Server{
 		Addr:           cfg.Addr,
-		Handler:        mux,
+		Handler:        newHandler(cfg),
 		ReadTimeout:    cfg.Timeout,
 		WriteTimeout:   cfg.Timeout * 2,
 		IdleTimeout:    cfg.Timeout * 10,
@@ -206,9 +336,9 @@ func Serve(cfg *Config) error {
 	return svr.ListenAndServe()
 }
 
-func BASICAUTH(next http.Handler) http.Handler {
+func basicAuthMiddleware(next http.Handler, creds *AuthCreds) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !validBasicAuth(r) {
+		if !validBasicAuth(r, creds) {
 			w.Header().Set("WWW-Authenticate", `Basic realm="dserve Basic Authentication"`)
 			http.Error(w, "Not Authorized", http.StatusUnauthorized)
 			return
@@ -219,7 +349,11 @@ func BASICAUTH(next http.Handler) http.Handler {
 
 func hideRootDotfiles(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/.") {
+		if strings.ContainsAny(r.URL.Path, "\\\x00") {
+			http.Error(w, "invalid path", http.StatusBadRequest)
+			return
+		}
+		if strings.HasPrefix(path.Clean("/"+r.URL.Path), "/.") {
 			http.Error(w, "access to dotfiles in root directory is forbidden", http.StatusForbidden)
 			return
 		}
@@ -264,30 +398,29 @@ type AuthCreds struct {
 	Password string `json:"password"`
 }
 
-var creds *AuthCreds
-
-func authInit(bAuth string) error {
+func parseBasicAuth(bAuth string) (*AuthCreds, error) {
 	if bAuth == "" {
-		return nil
+		return nil, nil
 	}
 	i := strings.Index(bAuth, ":")
 	if i < 3 || i >= len(bAuth)-1 {
-		return errors.New("invalid basicauth flag value: value should be USERNAME:PASSWORD, e.g. dserve -basicauth admin:passw0rd")
+		return nil, errors.New("invalid basicauth flag value: value should be USERNAME:PASSWORD, e.g. dserve -basicauth admin:passw0rd")
 	}
-	creds = &AuthCreds{
+	return &AuthCreds{
 		Username: bAuth[:i],
 		Password: bAuth[i+1:],
-	}
-	return nil
+	}, nil
 }
 
-func validBasicAuth(r *http.Request) bool {
+func validBasicAuth(r *http.Request, creds *AuthCreds) bool {
 	if creds == nil {
 		return false
 	}
 	u, p, ok := r.BasicAuth()
 	if !ok {
-		return ok
+		return false
 	}
-	return u == creds.Username && p == creds.Password
+	userMatch := subtle.ConstantTimeCompare([]byte(u), []byte(creds.Username))
+	passMatch := subtle.ConstantTimeCompare([]byte(p), []byte(creds.Password))
+	return (userMatch & passMatch) == 1
 }

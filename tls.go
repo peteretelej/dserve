@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -15,23 +16,32 @@ import (
 	"time"
 )
 
-var configDir = func() string {
+func defaultCertDir() (string, error) {
 	dir, err := os.UserConfigDir()
 	if err != nil || dir == "" {
-		return filepath.Join(".", ".dserve")
+		// Create a private per-process temp dir rather than ./.dserve or a
+		// predictable shared /tmp/dserve path.
+		return os.MkdirTemp("", "dserve-tls-*")
 	}
-	return filepath.Join(dir, "dserve")
+	return filepath.Join(dir, "dserve"), nil
 }
 
-func certPaths() (string, string) {
-	dir := configDir()
+func certPathsIn(dir string) (string, string) {
 	return filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
 }
 
 func loadOrGenerateCert() (string, string, error) {
-	certPath, keyPath := certPaths()
+	dir, err := defaultCertDir()
+	if err != nil {
+		return "", "", err
+	}
+	return loadOrGenerateCertIn(dir)
+}
 
-	if certExists(certPath, keyPath) {
+func loadOrGenerateCertIn(dir string) (string, string, error) {
+	certPath, keyPath := certPathsIn(dir)
+
+	if certValid(certPath, keyPath) {
 		return certPath, keyPath, nil
 	}
 
@@ -40,20 +50,31 @@ func loadOrGenerateCert() (string, string, error) {
 		return "", "", err
 	}
 
-	if err := saveCert(certPEM, keyPEM); err != nil {
+	if err := saveCertTo(dir, certPEM, keyPEM); err != nil {
 		return "", "", err
 	}
 
 	return certPath, keyPath, nil
 }
 
-func certExists(certPath, keyPath string) bool {
-	_, err1 := os.Stat(certPath)
-	_, err2 := os.Stat(keyPath)
-	return err1 == nil && err2 == nil
+func certValid(certPath, keyPath string) bool {
+	pair, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil || len(pair.Certificate) == 0 {
+		return false
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return false
+	}
+	now := time.Now()
+	return !now.Before(leaf.NotBefore) && now.Before(leaf.NotAfter)
 }
 
 func generateSelfSignedCert() ([]byte, []byte, error) {
+	return generateSelfSignedCertForWindow(time.Now().Add(-5*time.Minute), time.Now().Add(365*24*time.Hour))
+}
+
+func generateSelfSignedCertForWindow(notBefore, notAfter time.Time) ([]byte, []byte, error) {
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, nil, err
@@ -67,11 +88,11 @@ func generateSelfSignedCert() ([]byte, []byte, error) {
 	template := x509.Certificate{
 		SerialNumber: serialNumber,
 		Subject:      pkix.Name{CommonName: "localhost"},
-		NotBefore:    time.Now(),
-		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{"localhost"},
+		DNSNames:     []string{"localhost", "*.localhost"},
 		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
 	}
 
@@ -93,18 +114,20 @@ func generateSelfSignedCert() ([]byte, []byte, error) {
 	return certPEM, keyPEM, nil
 }
 
-func saveCert(certPEM, keyPEM []byte) error {
-	dir := configDir()
+func saveCertTo(dir string, certPEM, keyPEM []byte) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
 
-	certPath, keyPath := certPaths()
+	certPath, keyPath := certPathsIn(dir)
 
 	if err := os.WriteFile(certPath, certPEM, 0644); err != nil {
 		return err
 	}
-	return os.WriteFile(keyPath, keyPEM, 0600)
+	if err := os.WriteFile(keyPath, keyPEM, 0600); err != nil {
+		return err
+	}
+	return os.Chmod(keyPath, 0600)
 }
 
 func getLocalIPs() []net.IP {

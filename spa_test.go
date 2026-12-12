@@ -9,6 +9,7 @@ import (
 )
 
 func TestSpaMiddleware(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 
 	if err := os.WriteFile(filepath.Join(tmpDir, "index.html"), []byte("SPA Index"), 0644); err != nil {
@@ -27,14 +28,11 @@ func TestSpaMiddleware(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	oldWd, _ := os.Getwd()
-	_ = os.Chdir(tmpDir)
-	defer func() { _ = os.Chdir(oldWd) }()
-
-	fileServer := http.FileServer(http.Dir("."))
+	fileServer := http.FileServer(http.Dir(tmpDir))
 
 	t.Run("serves existing file", func(t *testing.T) {
-		wrapped := spaMiddleware(fileServer, "index.html")
+		t.Parallel()
+		wrapped := spaMiddleware(fileServer, tmpDir, "index.html", false)
 		req := httptest.NewRequest("GET", "/style.css", nil)
 		rec := httptest.NewRecorder()
 
@@ -49,7 +47,8 @@ func TestSpaMiddleware(t *testing.T) {
 	})
 
 	t.Run("serves file in subdirectory", func(t *testing.T) {
-		wrapped := spaMiddleware(fileServer, "index.html")
+		t.Parallel()
+		wrapped := spaMiddleware(fileServer, tmpDir, "index.html", false)
 		req := httptest.NewRequest("GET", "/assets/main.js", nil)
 		rec := httptest.NewRecorder()
 
@@ -64,7 +63,8 @@ func TestSpaMiddleware(t *testing.T) {
 	})
 
 	t.Run("serves index.html for missing path", func(t *testing.T) {
-		wrapped := spaMiddleware(fileServer, "index.html")
+		t.Parallel()
+		wrapped := spaMiddleware(fileServer, tmpDir, "index.html", false)
 		req := httptest.NewRequest("GET", "/app/users/123", nil)
 		rec := httptest.NewRecorder()
 
@@ -79,7 +79,8 @@ func TestSpaMiddleware(t *testing.T) {
 	})
 
 	t.Run("serves custom fallback file", func(t *testing.T) {
-		wrapped := spaMiddleware(fileServer, "app.html")
+		t.Parallel()
+		wrapped := spaMiddleware(fileServer, tmpDir, "app.html", false)
 		req := httptest.NewRequest("GET", "/some/route", nil)
 		rec := httptest.NewRecorder()
 
@@ -94,7 +95,8 @@ func TestSpaMiddleware(t *testing.T) {
 	})
 
 	t.Run("serves root index.html", func(t *testing.T) {
-		wrapped := spaMiddleware(fileServer, "index.html")
+		t.Parallel()
+		wrapped := spaMiddleware(fileServer, tmpDir, "index.html", false)
 		req := httptest.NewRequest("GET", "/", nil)
 		rec := httptest.NewRecorder()
 
@@ -102,6 +104,17 @@ func TestSpaMiddleware(t *testing.T) {
 
 		if rec.Code != http.StatusOK {
 			t.Errorf("expected 200, got %d", rec.Code)
+		}
+	})
+
+	t.Run("blocks root dotfile instead of falling back", func(t *testing.T) {
+		t.Parallel()
+		wrapped := spaMiddleware(fileServer, tmpDir, "index.html", false)
+		req := httptest.NewRequest("GET", "/.env", nil)
+		rec := httptest.NewRecorder()
+		wrapped.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("expected 403, got %d", rec.Code)
 		}
 	})
 }

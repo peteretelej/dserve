@@ -3,16 +3,19 @@ package main
 import (
 	"bytes"
 	"fmt"
-	"io"
+	"io/fs"
 	"net/http"
-	"os"
+	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
 )
+
+const maxLiveReloadBuffer = 10 << 20 // 10MB cap for buffering HTML responses
 
 var liveReloadScript = []byte(`<script>
 (function(){
@@ -23,11 +26,12 @@ var liveReloadScript = []byte(`<script>
 </script>`)
 
 type LiveReload struct {
-	clients   map[chan struct{}]bool
-	mu        sync.RWMutex
-	watcher   *fsnotify.Watcher
-	patterns  []string
-	debouncer *time.Timer
+	clients    map[chan struct{}]bool
+	mu         sync.RWMutex
+	watcher    *fsnotify.Watcher
+	patterns   []string
+	debouncer  *time.Timer
+	closed     bool
 	debounceMu sync.Mutex
 }
 
@@ -61,16 +65,19 @@ func parsePatterns(s string) []string {
 }
 
 func (lr *LiveReload) Watch(dir string) error {
-	return filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+	cleanDir := filepath.Clean(dir)
+	return filepath.WalkDir(cleanDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
-		if info.IsDir() {
-			name := info.Name()
-			if strings.HasPrefix(name, ".") || name == "node_modules" || name == "vendor" {
-				return filepath.SkipDir
+		if d.IsDir() {
+			if p != cleanDir {
+				name := d.Name()
+				if strings.HasPrefix(name, ".") || name == "node_modules" || name == "vendor" {
+					return filepath.SkipDir
+				}
 			}
-			return lr.watcher.Add(path)
+			return lr.watcher.Add(p)
 		}
 		return nil
 	})
@@ -84,7 +91,7 @@ func (lr *LiveReload) Start() {
 				if !ok {
 					return
 				}
-				if event.Op&(fsnotify.Write|fsnotify.Create) != 0 {
+				if event.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename) != 0 {
 					if lr.matchesPattern(event.Name) {
 						lr.notifyDebounced()
 					}
@@ -101,6 +108,9 @@ func (lr *LiveReload) Start() {
 func (lr *LiveReload) notifyDebounced() {
 	lr.debounceMu.Lock()
 	defer lr.debounceMu.Unlock()
+	if lr.closed {
+		return
+	}
 	if lr.debouncer != nil {
 		lr.debouncer.Stop()
 	}
@@ -139,7 +149,29 @@ func (lr *LiveReload) Notify() {
 	}
 }
 
+func supportsFlush(w http.ResponseWriter) bool {
+	for {
+		if _, ok := w.(http.Flusher); ok {
+			return true
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return false
+		}
+		w = u.Unwrap()
+	}
+}
+
 func (lr *LiveReload) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !supportsFlush(w) {
+		http.Error(w, "SSE not supported", http.StatusInternalServerError)
+		return
+	}
+
+	rc := http.NewResponseController(w)
+	// Clear http.Server WriteTimeout so long-lived SSE connections stay open.
+	_ = rc.SetWriteDeadline(time.Time{})
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -156,20 +188,22 @@ func (lr *LiveReload) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		lr.mu.Unlock()
 	}()
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "SSE not supported", http.StatusInternalServerError)
+	if _, err := fmt.Fprintf(w, ": connected\n\n"); err != nil {
 		return
 	}
-
-	fmt.Fprintf(w, ": connected\n\n")
-	flusher.Flush()
+	if err := rc.Flush(); err != nil {
+		return
+	}
 
 	for {
 		select {
 		case <-ch:
-			fmt.Fprintf(w, "data: reload\n\n")
-			flusher.Flush()
+			if _, err := fmt.Fprintf(w, "data: reload\n\n"); err != nil {
+				return
+			}
+			if err := rc.Flush(); err != nil {
+				return
+			}
 		case <-r.Context().Done():
 			return
 		}
@@ -177,73 +211,120 @@ func (lr *LiveReload) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (lr *LiveReload) Close() error {
+	lr.debounceMu.Lock()
+	lr.closed = true
+	if lr.debouncer != nil {
+		lr.debouncer.Stop()
+		lr.debouncer = nil
+	}
+	lr.debounceMu.Unlock()
 	return lr.watcher.Close()
 }
 
 func liveReloadMiddleware(next http.Handler, lr *LiveReload) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.Path
-		isHTML := strings.HasSuffix(path, ".html") ||
-			strings.HasSuffix(path, ".htm") ||
-			path == "/" ||
-			(strings.HasSuffix(path, "/") && !strings.Contains(filepath.Base(path), "."))
+	return liveReloadMiddlewareWithLimit(next, lr, maxLiveReloadBuffer)
+}
 
-		if !isHTML {
+func liveReloadMiddlewareWithLimit(next http.Handler, _ *LiveReload, maxBytes int) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.Header.Get("Range") != "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		ext := strings.ToLower(path.Ext(r.URL.Path))
+		if ext != "" && ext != ".html" && ext != ".htm" {
 			next.ServeHTTP(w, r)
 			return
 		}
 
 		rec := &liveResponseRecorder{
 			ResponseWriter: w,
-			body:           &bytes.Buffer{},
 			statusCode:     http.StatusOK,
+			maxBytes:       maxBytes,
 		}
 		next.ServeHTTP(rec, r)
 
-		body := rec.body.Bytes()
-		contentType := rec.Header().Get("Content-Type")
-		if !strings.Contains(contentType, "text/html") {
-			rec.Header().Del("Content-Length")
-			w.WriteHeader(rec.statusCode)
-			_, _ = w.Write(body)
+		if rec.passthrough || !rec.wroteHeader {
 			return
 		}
 
-		if idx := bytes.LastIndex(body, []byte("</body>")); idx != -1 {
-			body = append(body[:idx], append(liveReloadScript, body[idx:]...)...)
-		} else if idx := bytes.LastIndex(body, []byte("</html>")); idx != -1 {
-			body = append(body[:idx], append(liveReloadScript, body[idx:]...)...)
-		} else {
-			body = append(body, liveReloadScript...)
-		}
-
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
+		out := injectLiveReloadScript(rec.body.Bytes())
+		w.Header().Set("Content-Length", strconv.Itoa(len(out)))
 		w.WriteHeader(rec.statusCode)
-		_, _ = w.Write(body)
+		_, _ = w.Write(out)
 	})
+}
+
+func injectLiveReloadScript(body []byte) []byte {
+	idx := bytes.LastIndex(body, []byte("</body>"))
+	if idx == -1 {
+		idx = bytes.LastIndex(body, []byte("</html>"))
+	}
+	out := make([]byte, 0, len(body)+len(liveReloadScript))
+	if idx != -1 {
+		out = append(out, body[:idx]...)
+		out = append(out, liveReloadScript...)
+		out = append(out, body[idx:]...)
+	} else {
+		out = append(out, body...)
+		out = append(out, liveReloadScript...)
+	}
+	return out
 }
 
 type liveResponseRecorder struct {
 	http.ResponseWriter
-	body       *bytes.Buffer
-	statusCode int
+	body        bytes.Buffer
+	statusCode  int
+	maxBytes    int
 	wroteHeader bool
+	passthrough bool
+}
+
+func (r *liveResponseRecorder) isHTMLCandidate(code int) bool {
+	if code < 200 || code >= 300 || code == http.StatusNoContent {
+		return false
+	}
+	if r.Header().Get("Content-Encoding") != "" {
+		return false
+	}
+	return strings.Contains(strings.ToLower(r.Header().Get("Content-Type")), "text/html")
 }
 
 func (r *liveResponseRecorder) WriteHeader(code int) {
-	if !r.wroteHeader {
-		r.statusCode = code
-		r.wroteHeader = true
+	if r.wroteHeader {
+		return
+	}
+	r.wroteHeader = true
+	r.statusCode = code
+	if !r.isHTMLCandidate(code) {
+		r.passthrough = true
+		r.ResponseWriter.WriteHeader(code)
 	}
 }
 
 func (r *liveResponseRecorder) Write(b []byte) (int, error) {
 	if !r.wroteHeader {
-		r.wroteHeader = true
+		if r.Header().Get("Content-Type") == "" {
+			r.Header().Set("Content-Type", http.DetectContentType(b))
+		}
+		r.WriteHeader(http.StatusOK)
+	}
+	if r.passthrough {
+		return r.ResponseWriter.Write(b)
+	}
+	if r.body.Len()+len(b) > r.maxBytes {
+		r.passthrough = true
+		r.ResponseWriter.WriteHeader(r.statusCode)
+		if r.body.Len() > 0 {
+			if _, err := r.ResponseWriter.Write(r.body.Bytes()); err != nil {
+				r.body.Reset()
+				return 0, err
+			}
+			r.body.Reset()
+		}
+		return r.ResponseWriter.Write(b)
 	}
 	return r.body.Write(b)
-}
-
-func (r *liveResponseRecorder) ReadFrom(src io.Reader) (int64, error) {
-	return io.Copy(r.body, src)
 }
