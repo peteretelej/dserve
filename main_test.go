@@ -192,7 +192,7 @@ func TestBasicAuthProtectsAllEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lr.Close()
+	t.Cleanup(func() { _ = lr.Close() })
 
 	handler := newHandler(&Config{
 		Dir:        dir,
@@ -273,7 +273,7 @@ func TestLiveReloadWithCompressDoesNotCorruptHTML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lr.Close()
+	t.Cleanup(func() { _ = lr.Close() })
 
 	handler := newHandler(&Config{
 		Dir:        dir,
@@ -310,6 +310,65 @@ func TestLiveReloadWithCompressDoesNotCorruptHTML(t *testing.T) {
 			html := string(decompressed)
 			if !strings.Contains(html, "<h1>Hello</h1>") || !strings.Contains(html, "EventSource('/__livereload')") {
 				t.Errorf("unexpected decompressed HTML: %q", html)
+			}
+		})
+	}
+}
+
+func TestWebUILiveReloadInjectsBrowseHTML(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "index.html"), []byte("<!DOCTYPE html><html><body><h1>Index</h1></body></html>"), 0644)
+	_ = os.WriteFile(filepath.Join(dir, "page.htm"), []byte("<html><body><p>Legacy</p></body></html>"), 0644)
+	_ = os.WriteFile(filepath.Join(dir, "app.js"), []byte("console.log('ok');"), 0644)
+
+	lr, err := NewLiveReload("*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lr.Close() })
+
+	handler := newHandler(&Config{
+		Dir:        dir,
+		WebUI:      true,
+		LiveReload: lr,
+	})
+
+	tests := []struct {
+		name       string
+		target     string
+		accept     string
+		wantSubstr string
+		wantReload bool
+	}{
+		{"htm file", "/__browse/page.htm", "", "<p>Legacy</p>", true},
+		{"html file", "/__browse/index.html", "", "<h1>Index</h1>", true},
+		{"js file", "/__browse/app.js", "", "console.log('ok');", false},
+		{"directory listing", "/__browse/", "", `basePath:"/__browse"`, true},
+		{"directory json", "/__browse/", "application/json", `"page.htm"`, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest(http.MethodGet, tt.target, nil)
+			if tt.accept != "" {
+				req.Header.Set("Accept", tt.accept)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s: got %d, want 200", tt.target, rec.Code)
+			}
+			body := rec.Body.String()
+			if !strings.Contains(body, tt.wantSubstr) {
+				t.Errorf("GET %s: missing %q in body %q", tt.target, tt.wantSubstr, body)
+			}
+			hasReload := strings.Contains(body, "EventSource('/__livereload')")
+			if hasReload != tt.wantReload {
+				t.Errorf("GET %s: live reload injected=%v, want %v", tt.target, hasReload, tt.wantReload)
 			}
 		})
 	}

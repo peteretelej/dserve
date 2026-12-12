@@ -274,7 +274,11 @@ func newHandler(cfg *Config) http.Handler {
 	}
 
 	if cfg.WebUI {
-		mux.Handle("/__browse/", http.StripPrefix("/__browse", uiHandler(rootDir, "/__browse", uploadEnabled, cfg.Zip, cfg.Dotfiles)))
+		browseHandler := http.StripPrefix("/__browse", uiHandler(rootDir, "/__browse", uploadEnabled, cfg.Zip, cfg.Dotfiles))
+		if cfg.LiveReload != nil {
+			browseHandler = liveReloadMiddleware(browseHandler, cfg.LiveReload)
+		}
+		mux.Handle("/__browse/", browseHandler)
 	}
 
 	var fsHandler http.Handler
