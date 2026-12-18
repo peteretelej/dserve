@@ -161,7 +161,23 @@ func (p PolicyFS) validateInTreeSymlinks(root *os.Root, norm string, allowDotfil
 	if len(resolved) == 0 {
 		return ".", nil
 	}
-	return strings.Join(resolved, "/"), nil
+	resolvedRel := strings.Join(resolved, "/")
+	if runtime.GOOS == "windows" && p.Scope == ScopeDir && resolvedRel != "." {
+		canonical, err := filepath.EvalSymlinks(filepath.Join(p.CanonicalDir, filepath.FromSlash(resolvedRel)))
+		if err != nil {
+			return "", ErrPolicyPathDenied
+		}
+		canonRel, err := filepath.Rel(p.CanonicalDir, canonical)
+		if err != nil || canonRel == "" || canonRel == ".." || strings.HasPrefix(canonRel, ".."+string(filepath.Separator)) || filepath.IsAbs(canonRel) {
+			return "", ErrPolicyPathDenied
+		}
+		canonSlash := filepath.ToSlash(canonRel)
+		if err := ValidateRequestRelPath(canonSlash, allowDotfiles); err != nil {
+			return "", ErrPolicyPathDenied
+		}
+		return canonSlash, nil
+	}
+	return resolvedRel, nil
 }
 
 func (p PolicyFS) Open(rel string) (*os.File, fs.FileInfo, func(), error) {

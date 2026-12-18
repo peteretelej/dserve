@@ -411,6 +411,13 @@ func TestStage2ValidateRequestRelPath(t *testing.T) {
 		"NUL",
 		"sub/COM1.txt",
 		"sub//file.txt",
+		"credentials.json.",
+		"credentials.json ",
+		"sub/app.pem.",
+		"sub/tls.key ",
+		"id_rsa ",
+		"id_ed25519 ",
+		"infra/prod.tfstate ",
 	}
 	for _, p := range invalidSyntax {
 		for _, allowDot := range []bool{false, true} {
@@ -418,6 +425,21 @@ func TestStage2ValidateRequestRelPath(t *testing.T) {
 			if !errors.Is(err, ErrInvalidRequestPath) {
 				t.Errorf("ValidateRequestRelPath(%q, %v) = %v, want ErrInvalidRequestPath", p, allowDot, err)
 			}
+		}
+	}
+
+	// Defense-in-depth: secret name matcher also strips trailing dots and spaces.
+	for _, name := range []string{
+		"credentials.json.",
+		"credentials.json ",
+		"app.pem.",
+		"tls.key ",
+		"id_rsa ",
+		"id_ed25519 ",
+		"prod.tfstate ",
+	} {
+		if !isAlwaysDeniedSecretName(name) {
+			t.Errorf("isAlwaysDeniedSecretName(%q) = false, want true", name)
 		}
 	}
 
@@ -740,6 +762,158 @@ func TestPolicyFSAndSymlinkHardening(t *testing.T) {
 		}
 		closeFn()
 		_ = f
+	})
+
+	t.Run("trailing dot and space secret bypass blocked", func(t *testing.T) {
+		dir := t.TempDir()
+		for _, sub := range []string{"sub", "infra"} {
+			if err := os.MkdirAll(filepath.Join(dir, sub), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write(filepath.Join(dir, "credentials.json"), `{"secret":true}`)
+		write(filepath.Join(dir, "sub", "app.pem"), "PEM")
+		write(filepath.Join(dir, "sub", "tls.key"), "KEY")
+		write(filepath.Join(dir, "id_rsa"), "RSA")
+		write(filepath.Join(dir, "id_ed25519"), "ED25519")
+		write(filepath.Join(dir, "infra", "prod.tfstate"), "{}")
+
+		localFS, err := NewLegacyPolicyFS(dir, false)
+		if err != nil {
+			t.Fatalf("NewLegacyPolicyFS failed: %v", err)
+		}
+
+		for _, reqPath := range []string{
+			"credentials.json.",
+			"credentials.json ",
+			"sub/app.pem.",
+			"sub/tls.key ",
+			"id_rsa ",
+			"id_ed25519 ",
+			"infra/prod.tfstate ",
+		} {
+			if _, _, _, err := localFS.Open(reqPath); !errors.Is(err, ErrInvalidRequestPath) {
+				t.Errorf("Open(%q) = %v, want ErrInvalidRequestPath", reqPath, err)
+			}
+			if _, err := localFS.Stat(reqPath); !errors.Is(err, ErrInvalidRequestPath) {
+				t.Errorf("Stat(%q) = %v, want ErrInvalidRequestPath", reqPath, err)
+			}
+		}
+	})
+
+	t.Run("windows 8.3 short-name alias denial", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			t.Skip("Windows-only NTFS 8.3 short-name regression test")
+		}
+
+		dir := t.TempDir()
+		for _, sub := range []string{
+			filepath.Join("sub", ".git"),
+			"infra",
+		} {
+			if err := os.MkdirAll(filepath.Join(dir, sub), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write(filepath.Join(dir, ".env"), "SECRET=1")
+		write(filepath.Join(dir, "credentials.json"), `{"secret":true}`)
+		write(filepath.Join(dir, "sub", ".git", "config"), "[core]")
+		write(filepath.Join(dir, "id_ed25519"), "ED25519")
+		write(filepath.Join(dir, "infra", "terraform.tfstate"), "{}")
+		write(filepath.Join(dir, "longpublicfile.txt"), "public-ok")
+
+		helperBat := filepath.Join(t.TempDir(), "short.cmd")
+		write(helperBat, "@for %%I in (\"%TARGET_PATH%\") do @echo %%~snxI\r\n")
+		shortBaseName := func(fullPath string) string {
+			t.Helper()
+			cmd := exec.Command("cmd", "/c", helperBat)
+			cmd.Env = append(os.Environ(), "TARGET_PATH="+fullPath)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("query 8.3 short name for %q failed: %v (%s)", fullPath, err, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+
+		envShort := shortBaseName(filepath.Join(dir, ".env"))
+		credShort := shortBaseName(filepath.Join(dir, "credentials.json"))
+		gitShort := shortBaseName(filepath.Join(dir, "sub", ".git"))
+		keyShort := shortBaseName(filepath.Join(dir, "id_ed25519"))
+		tfShort := shortBaseName(filepath.Join(dir, "infra", "terraform.tfstate"))
+		pubShort := shortBaseName(filepath.Join(dir, "longpublicfile.txt"))
+
+		if envShort == "" || strings.EqualFold(envShort, ".env") {
+			t.Skipf("NTFS 8.3 short names are disabled on test volume (%s)", dir)
+		}
+		for _, tc := range []struct {
+			longName  string
+			shortName string
+		}{
+			{".env", envShort},
+			{"credentials.json", credShort},
+			{".git", gitShort},
+			{"id_ed25519", keyShort},
+			{"terraform.tfstate", tfShort},
+			{"longpublicfile.txt", pubShort},
+		} {
+			if !strings.Contains(tc.shortName, "~") || strings.EqualFold(tc.shortName, tc.longName) {
+				t.Fatalf("expected valid 8.3 short name for %q, got %q", tc.longName, tc.shortName)
+			}
+		}
+
+		localFS, err := NewLegacyPolicyFS(dir, false)
+		if err != nil {
+			t.Fatalf("NewLegacyPolicyFS failed: %v", err)
+		}
+
+		deniedAliases := []string{
+			envShort,
+			credShort,
+			"sub/" + gitShort,
+			"sub/" + gitShort + "/config",
+			keyShort,
+			"infra/" + tfShort,
+		}
+		for _, alias := range deniedAliases {
+			if _, _, _, err := localFS.Open(alias); !errors.Is(err, ErrPolicyPathDenied) {
+				t.Errorf("Open(%q) = %v, want ErrPolicyPathDenied", alias, err)
+			}
+			if _, err := localFS.Stat(alias); !errors.Is(err, ErrPolicyPathDenied) {
+				t.Errorf("Stat(%q) = %v, want ErrPolicyPathDenied", alias, err)
+			}
+		}
+		if _, err := localFS.ReadDir("sub/" + gitShort); !errors.Is(err, ErrPolicyPathDenied) {
+			t.Errorf("ReadDir(%q) = %v, want ErrPolicyPathDenied", "sub/"+gitShort, err)
+		}
+		if err := localFS.Walk("sub/"+gitShort, func(string, fs.FileInfo, func() (*os.File, error)) error { return nil }); !errors.Is(err, ErrPolicyPathDenied) {
+			t.Errorf("Walk(%q) = %v, want ErrPolicyPathDenied", "sub/"+gitShort, err)
+		}
+
+		// Regular non-secret file remains accessible via its 8.3 alias.
+		f, _, closeFn, err := localFS.Open(pubShort)
+		if err != nil {
+			t.Fatalf("Open(%q) for public file failed: %v", pubShort, err)
+		}
+		body, readErr := io.ReadAll(f)
+		closeFn()
+		if readErr != nil || string(body) != "public-ok" {
+			t.Errorf("Open(%q) body = %q (err=%v), want public-ok", pubShort, string(body), readErr)
+		}
+
+		// With AllowDotfiles=true, 8.3 alias to .env is permitted.
+		dotFS, err := NewLegacyPolicyFS(dir, true)
+		if err != nil {
+			t.Fatalf("NewLegacyPolicyFS(allowDotfiles=true) failed: %v", err)
+		}
+		ef, _, eClose, err := dotFS.Open(envShort)
+		if err != nil {
+			t.Fatalf("Open(%q) with AllowDotfiles=true failed: %v", envShort, err)
+		}
+		ebody, ereadErr := io.ReadAll(ef)
+		eClose()
+		if ereadErr != nil || string(ebody) != "SECRET=1" {
+			t.Errorf("Open(%q) with AllowDotfiles=true body = %q (err=%v), want SECRET=1", envShort, string(ebody), ereadErr)
+		}
 	})
 }
 

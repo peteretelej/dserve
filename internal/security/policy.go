@@ -345,6 +345,9 @@ func normalizeRelPath(rel string) (string, error) {
 		if seg == "" || seg == "." || seg == ".." {
 			return "", ErrInvalidRequestPath
 		}
+		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+			return "", ErrInvalidRequestPath
+		}
 		if isWindowsReservedName(seg) {
 			return "", ErrInvalidRequestPath
 		}
@@ -370,6 +373,7 @@ func isDeniedRelPath(norm string) bool {
 }
 
 func isAlwaysDeniedSecretName(lower string) bool {
+	lower = strings.TrimRight(lower, ". ")
 	if lower == ".env" || strings.HasPrefix(lower, ".env.") {
 		return true
 	}
