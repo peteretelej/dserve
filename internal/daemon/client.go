@@ -84,6 +84,12 @@ func (c *Client) client() *http.Client {
 	return NewClient().httpClient
 }
 
+func (c *Client) closeIdleConnections() {
+	if c != nil && c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+}
+
 // Probe reads daemon.json read-only and verifies the daemon responds to authenticated GET /_control/health.
 func (c *Client) Probe(ctx context.Context, stateDir string) (*HealthResponse, *DaemonState, error) {
 	resolvedDir, err := resolveStateDir(stateDir)
@@ -187,6 +193,7 @@ func (c *Client) Shutdown(ctx context.Context, st *DaemonState, onlyIfIdle bool)
 		}
 		return err
 	}
+	c.closeIdleConnections()
 	return nil
 }
 
@@ -337,6 +344,7 @@ func (c *Client) waitForShutdownExit(ctx context.Context, stateDir, oldInstanceI
 		attemptCtx, cancel := context.WithTimeout(ctx, minDuration(remaining, 500*time.Millisecond))
 		health, st, probeErr := c.Probe(attemptCtx, stateDir)
 		cancel()
+		c.closeIdleConnections()
 
 		if probeErr == nil && st != nil && st.InstanceID != oldInstanceID {
 			// A newer daemon instance already started and took over.

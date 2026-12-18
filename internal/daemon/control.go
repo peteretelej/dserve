@@ -123,7 +123,20 @@ func newControlHandler(cfg controlHandlerConfig) http.Handler {
 	mux.HandleFunc("POST /_control/shutdown", api.handleShutdown)
 
 	sem := make(chan struct{}, MaxControlConcurrentConns)
-	return controlAuthMiddleware(cfg.expectedHost, cfg.token, sem, mux)
+	base := controlAuthMiddleware(cfg.expectedHost, cfg.token, sem, mux)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if api.isShuttingDown() {
+			w.Header().Set("Connection", "close")
+		}
+		base.ServeHTTP(w, r)
+	})
+}
+
+func (a *controlAPI) isShuttingDown() bool {
+	a.lifecycleMu.RLock()
+	shuttingDown := a.shuttingDown
+	a.lifecycleMu.RUnlock()
+	return shuttingDown
 }
 
 func controlAuthMiddleware(expectedHost, token string, sem chan struct{}, next http.Handler) http.Handler {
@@ -178,6 +191,9 @@ func controlAuthMiddleware(expectedHost, token string, sem chan struct{}, next h
 }
 
 func (a *controlAPI) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	if a.isShuttingDown() {
+		w.Header().Set("Connection", "close")
+	}
 	resp := HealthResponse{
 		PID:          a.cfg.pid,
 		InstanceID:   a.cfg.instanceID,
@@ -212,6 +228,7 @@ func (a *controlAPI) handleServeMount(w http.ResponseWriter, r *http.Request) {
 	a.lifecycleMu.RLock()
 	if a.shuttingDown {
 		a.lifecycleMu.RUnlock()
+		w.Header().Set("Connection", "close")
 		writeControlError(w, http.StatusServiceUnavailable, security.CodeDaemonUnavailable, "daemon is shutting down", "retry the request once the daemon restarts")
 		return
 	}
@@ -333,6 +350,7 @@ func (a *controlAPI) handleShutdown(w http.ResponseWriter, r *http.Request) {
 	a.lifecycleMu.Unlock()
 
 	a.log("INFO", "shutdown_requested", "only_if_idle", req.OnlyIfIdle)
+	w.Header().Set("Connection", "close")
 	writeControlJSON(w, http.StatusOK, map[string]bool{"shutting_down": true})
 
 	if a.cfg.shutdownCh != nil {
