@@ -1,4 +1,5 @@
-dserve
+/dserve
+dserve.exe
 .basicauth.json
 dist/
 .github_token
