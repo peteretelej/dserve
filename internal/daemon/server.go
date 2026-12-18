@@ -173,7 +173,7 @@ func RunServer(ctx context.Context, opts ServerOptions) error {
 	reg := mount.NewRegistry(mount.RegistryConfig{
 		HMACSalt:     salt,
 		MaxShared:    cfg.MaxMounts,
-		PolicyOpts:   security.PolicyOptions{AllowRoots: cfg.AllowRoots},
+		PolicyOpts:   security.PolicyOptions{AllowRoots: cfg.AllowRoots, StateDir: stateDir},
 		AllowedHosts: cfg.AllowedHosts,
 		URLCfg: mount.URLConfig{
 			Scheme:        scheme,

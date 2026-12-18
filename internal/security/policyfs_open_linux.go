@@ -3,10 +3,65 @@
 package security
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 )
+
+func verifyOpenedRoot(canonicalDir string, root *os.Root) error {
+	dot, err := root.Open(".")
+	if err != nil {
+		return ErrPolicyPathDenied
+	}
+	defer dot.Close()
+
+	rawConn, err := dot.SyscallConn()
+	if err != nil {
+		return ErrPolicyPathDenied
+	}
+
+	var procLink string
+	var procErr error
+	if ctrlErr := rawConn.Control(func(fd uintptr) {
+		procLink, procErr = os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd))
+	}); ctrlErr != nil {
+		return ErrPolicyPathDenied
+	}
+	if procErr == nil {
+		if strings.HasSuffix(procLink, " (deleted)") || !sameCanonicalPath(procLink, canonicalDir) {
+			return ErrPolicyPathDenied
+		}
+		return nil
+	}
+
+	// Fallback when /proc is unavailable: walk canonicalDir without following symlinks from "/".
+	dotInfo, err := dot.Stat()
+	if err != nil || !dotInfo.IsDir() {
+		return ErrPolicyPathDenied
+	}
+	fsRoot, err := os.OpenRoot("/")
+	if err != nil {
+		return ErrPolicyPathDenied
+	}
+	defer fsRoot.Close()
+
+	rel := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(canonicalDir)), "/")
+	if rel == "" {
+		rel = "."
+	}
+	walked, walkedInfo, err := openNoFollowInRoot("/", fsRoot, rel, false)
+	if err != nil {
+		return ErrPolicyPathDenied
+	}
+	_ = walked.Close()
+	if !walkedInfo.IsDir() || !os.SameFile(walkedInfo, dotInfo) {
+		return ErrPolicyPathDenied
+	}
+	return nil
+}
 
 func openNoFollowSegments(_ string, root *os.Root, _ string, parts []string, _ bool) (*os.File, fs.FileInfo, error) {
 	rootDir, err := root.Open(".")

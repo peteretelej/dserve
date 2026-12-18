@@ -144,16 +144,6 @@ func controlAuthMiddleware(expectedHost, token string, sem chan struct{}, next h
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 
-		if sem != nil {
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			default:
-				writeControlError(w, http.StatusServiceUnavailable, security.CodeDaemonUnavailable, "control plane concurrency limit reached", "retry the request shortly")
-				return
-			}
-		}
-
 		if expectedHost == "" || r.Host != expectedHost {
 			writeControlError(w, http.StatusMisdirectedRequest, security.CodePolicyDenied, "control plane requires exact loopback Host header", "")
 			return
@@ -175,6 +165,16 @@ func controlAuthMiddleware(expectedHost, token string, sem chan struct{}, next h
 		if !ok || token == "" || subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
 			writeControlError(w, http.StatusUnauthorized, security.CodePolicyDenied, "missing or invalid bearer token", "")
 			return
+		}
+
+		if sem != nil {
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			default:
+				writeControlError(w, http.StatusServiceUnavailable, security.CodeDaemonUnavailable, "control plane concurrency limit reached", "retry the request shortly")
+				return
+			}
 		}
 
 		if r.Method == http.MethodPost || r.Method == http.MethodDelete {

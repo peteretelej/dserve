@@ -1514,3 +1514,248 @@ func TestPolicyFSOpenAndStatPreserveSymlinkAliasName(t *testing.T) {
 		t.Errorf("Stat(.) = (dir=%v, name=%q), want (true, %q)", rootStat.IsDir(), rootStat.Name(), rootInfo.Name())
 	}
 }
+
+func TestStage1DeniesHomeAndStateAncestors(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		goos     string
+		path     string
+		homeDir  string
+		tempDir  string
+		stateDir string
+	}{
+		{"windows Users ancestor of home", "windows", `C:\Users`, `C:\Users\Alice`, `C:\Users\Alice\AppData\Local\Temp`, `C:\Users\Alice\.dserve`},
+		{"darwin Users ancestor of home", "darwin", "/Users", "/Users/Alice", "/var/folders/tmp", "/Users/Alice/.dserve"},
+		{"linux home ancestor of home", "linux", "/home", "/home/alice", "/tmp", "/home/alice/.dserve"},
+		{"linux parent of custom stateDir", "linux", "/workspace/project", "/home/alice", "/tmp", "/workspace/project/dserve-state"},
+		{"windows parent of custom stateDir", "windows", `D:\work\proj`, `C:\Users\Alice`, `C:\Temp`, `D:\work\proj\state`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			target := MountTarget{
+				CanonicalDir:  tc.path,
+				CanonicalPath: tc.path,
+				Scope:         ScopeDir,
+			}
+			err := checkStage1PolicyForOS(target, tc.homeDir, tc.tempDir, tc.stateDir, tc.goos)
+			if err == nil || CodeOf(err) != CodePolicyDenied {
+				t.Errorf("checkStage1PolicyForOS(%q, %s) = %v, want POLICY_DENIED", tc.path, tc.goos, err)
+			}
+		})
+	}
+}
+
+func TestPolicyFSBlocksProtectedSubtreesFromParentMount(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	fakeHome := filepath.Join(base, "home")
+	cfgDir := filepath.Join(fakeHome, ".config")
+	chromeLogin := filepath.Join(cfgDir, "google-chrome", "Default", "Login Data")
+	safeCfg := filepath.Join(cfgDir, "myapp", "readme.txt")
+	if err := os.MkdirAll(filepath.Dir(chromeLogin), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(safeCfg), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(chromeLogin, []byte("chrome-creds"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(safeCfg, []byte("safe-config"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate mounting ~/.config directly via PolicyFS with EnforceProtectedPaths enabled.
+	target, err := ResolveAndValidateMount(cfgDir, PolicyOptions{
+		HomeDir:  fakeHome,
+		StateDir: filepath.Join(fakeHome, ".dserve"),
+	})
+	if err != nil {
+		t.Fatalf("ResolveAndValidateMount(.config) unexpected error: %v", err)
+	}
+	pfs := NewPolicyFS(target, false)
+
+	if _, _, _, err := pfs.Open("google-chrome/Default/Login Data"); !errors.Is(err, ErrPolicyPathDenied) {
+		t.Errorf("Open(google-chrome/...) = %v, want ErrPolicyPathDenied", err)
+	}
+	if _, err := pfs.Stat("google-chrome/Default/Login Data"); !errors.Is(err, ErrPolicyPathDenied) {
+		t.Errorf("Stat(google-chrome/...) = %v, want ErrPolicyPathDenied", err)
+	}
+	if _, err := pfs.ReadDir("google-chrome"); !errors.Is(err, ErrPolicyPathDenied) {
+		t.Errorf("ReadDir(google-chrome) = %v, want ErrPolicyPathDenied", err)
+	}
+
+	entries, err := pfs.ReadDir(".")
+	if err != nil {
+		t.Fatalf("ReadDir(.config): %v", err)
+	}
+	for _, e := range entries {
+		if strings.EqualFold(e.Name(), "google-chrome") {
+			t.Errorf("ReadDir(.config) leaked protected entry google-chrome")
+		}
+	}
+
+	var walked []string
+	if err := pfs.Walk(".", func(relPath string, _ fs.FileInfo, _ func() (*os.File, error)) error {
+		walked = append(walked, relPath)
+		return nil
+	}); err != nil {
+		t.Fatalf("Walk(.config): %v", err)
+	}
+	for _, w := range walked {
+		if strings.Contains(strings.ToLower(w), "google-chrome") {
+			t.Errorf("Walk(.config) leaked protected path %q", w)
+		}
+	}
+
+	// Safe sibling inside ~/.config remains accessible.
+	f, _, cleanup, err := pfs.Open("myapp/readme.txt")
+	if err != nil {
+		t.Fatalf("Open(myapp/readme.txt): %v", err)
+	}
+	b, _ := io.ReadAll(f)
+	cleanup()
+	if string(b) != "safe-config" {
+		t.Errorf("got %q, want safe-config", string(b))
+	}
+
+	// Non-hidden custom DSERVE_HOME inside a parent directory is also blocked at Stage 2 even if PolicyFS is constructed directly.
+	projDir := filepath.Join(base, "proj")
+	customState := filepath.Join(projDir, "dserve-state")
+	if err := os.MkdirAll(customState, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customState, "daemon.json"), []byte(`{"token":"secret"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "index.html"), []byte("ok"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	canonProj, err := filepath.EvalSymlinks(projDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonState, err := filepath.EvalSymlinks(customState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statePFS := PolicyFS{
+		CanonicalDir:          canonProj,
+		Scope:                 ScopeDir,
+		HomeDir:               fakeHome,
+		StateDir:              canonState,
+		EnforceProtectedPaths: true,
+	}
+	if _, _, _, err := statePFS.Open("dserve-state/daemon.json"); !errors.Is(err, ErrPolicyPathDenied) {
+		t.Errorf("Open(dserve-state/daemon.json) = %v, want ErrPolicyPathDenied", err)
+	}
+	if _, err := statePFS.ReadDir("dserve-state"); !errors.Is(err, ErrPolicyPathDenied) {
+		t.Errorf("ReadDir(dserve-state) = %v, want ErrPolicyPathDenied", err)
+	}
+}
+
+func TestOpenVerifiedRootConcurrentSwapNeverServesAttacker(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	realMount := filepath.Join(base, "mounted")
+	attacker := filepath.Join(base, "attacker")
+	if err := os.MkdirAll(realMount, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(attacker, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realMount, "a.txt"), []byte("legit"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(attacker, "a.txt"), []byte("stolen"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	probe := filepath.Join(base, "probe-dir-link")
+	if !createTestSymlink(t, attacker, probe) {
+		return
+	}
+	_ = os.Remove(probe)
+
+	pfs, err := NewLegacyPolicyFS(realMount, false)
+	if err != nil {
+		t.Fatalf("NewLegacyPolicyFS: %v", err)
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		backup := filepath.Join(base, "mounted-backup")
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if os.Rename(realMount, backup) == nil {
+				_ = os.Symlink(attacker, realMount)
+				_ = os.Remove(realMount)
+				_ = os.Rename(backup, realMount)
+			}
+		}
+	}()
+
+	for i := 0; i < 200; i++ {
+		f, _, cleanup, err := pfs.Open("a.txt")
+		if err != nil {
+			continue
+		}
+		body, readErr := io.ReadAll(f)
+		cleanup()
+		if readErr != nil {
+			continue
+		}
+		if string(body) != "legit" {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("root-swap TOCTOU bypass: read %q instead of legit", string(body))
+		}
+	}
+	close(stop)
+	wg.Wait()
+}
+
+func TestScopeFileCaseMatchingOnCaseInsensitiveOS(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := filepath.Join(dir, "Report.HTML")
+	if err := os.WriteFile(file, []byte("<h1>Hi</h1>"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	target, err := ResolveAndValidateMount(file, PolicyOptions{
+		StateDir: filepath.Join(t.TempDir(), "state"),
+	})
+	if err != nil {
+		t.Fatalf("ResolveAndValidateMount: %v", err)
+	}
+	pfs := NewPolicyFS(target, false)
+
+	f, _, cleanup, err := pfs.Open("report.html")
+	if isCaseInsensitiveOS(runtime.GOOS) {
+		if err != nil {
+			t.Fatalf("ScopeFile case-variant Open on %s failed: %v", runtime.GOOS, err)
+		}
+		cleanup()
+		_ = f
+	} else if !errors.Is(err, ErrPolicyPathDenied) {
+		if cleanup != nil {
+			cleanup()
+		}
+		t.Errorf("ScopeFile case-variant Open on %s = %v, want ErrPolicyPathDenied", runtime.GOOS, err)
+	}
+}

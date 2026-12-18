@@ -7,8 +7,42 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
+
+func verifyOpenedRoot(canonicalDir string, root *os.Root) error {
+	dot, err := root.Open(".")
+	if err != nil {
+		return ErrPolicyPathDenied
+	}
+	defer dot.Close()
+
+	dotInfo, err := dot.Stat()
+	if err != nil || !dotInfo.IsDir() {
+		return ErrPolicyPathDenied
+	}
+
+	fsRoot, err := os.OpenRoot("/")
+	if err != nil {
+		return ErrPolicyPathDenied
+	}
+	defer fsRoot.Close()
+
+	rel := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(canonicalDir)), "/")
+	if rel == "" {
+		rel = "."
+	}
+	walked, walkedInfo, err := openNoFollowInRoot("/", fsRoot, rel, false)
+	if err != nil {
+		return ErrPolicyPathDenied
+	}
+	_ = walked.Close()
+	if !walkedInfo.IsDir() || !os.SameFile(walkedInfo, dotInfo) {
+		return ErrPolicyPathDenied
+	}
+	return nil
+}
 
 func openNoFollowSegments(canonicalDir string, root *os.Root, resolvedRel string, parts []string, requireRegular bool) (*os.File, fs.FileInfo, error) {
 	curRoot := root

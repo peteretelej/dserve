@@ -78,7 +78,7 @@ func NewSessionRuntime(stateDir string) (*SessionRuntime, error) {
 	reg := mount.NewRegistry(mount.RegistryConfig{
 		HMACSalt:     salt,
 		MaxShared:    cfg.MaxMounts,
-		PolicyOpts:   security.PolicyOptions{AllowRoots: cfg.AllowRoots},
+		PolicyOpts:   security.PolicyOptions{AllowRoots: cfg.AllowRoots, StateDir: resolvedDir},
 		AllowedHosts: cfg.AllowedHosts,
 		URLCfg: mount.URLConfig{
 			Scheme:        "http",

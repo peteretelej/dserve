@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"runtime"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -15,6 +16,8 @@ var (
 	ntdll                        = syscall.NewLazyDLL("ntdll.dll")
 	procNtCreateFile             = ntdll.NewProc("NtCreateFile")
 	procRtlNtStatusToDosErrorNoT = ntdll.NewProc("RtlNtStatusToDosErrorNoTeb")
+	kernel32FS                   = syscall.NewLazyDLL("kernel32.dll")
+	procGetFinalPathNameByHandle = kernel32FS.NewProc("GetFinalPathNameByHandleW")
 )
 
 const (
@@ -60,6 +63,47 @@ type ntObjectAttributes struct {
 type ntIOStatusBlock struct {
 	Status      uint32
 	Information uintptr
+}
+
+func verifyOpenedRoot(canonicalDir string, root *os.Root) error {
+	dot, err := root.Open(".")
+	if err != nil {
+		return ErrPolicyPathDenied
+	}
+	defer dot.Close()
+
+	finalPath, err := getFinalPathByHandle(syscall.Handle(dot.Fd()))
+	runtime.KeepAlive(dot)
+	if err != nil || !sameCanonicalPath(finalPath, canonicalDir) {
+		return ErrPolicyPathDenied
+	}
+	return nil
+}
+
+func getFinalPathByHandle(h syscall.Handle) (string, error) {
+	buf := make([]uint16, 260)
+	for {
+		r1, _, e1 := procGetFinalPathNameByHandle.Call(
+			uintptr(h),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(len(buf)),
+			0, // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
+		)
+		if r1 == 0 {
+			return "", e1
+		}
+		if int(r1) < len(buf) {
+			return stripWinExtendedPrefix(syscall.UTF16ToString(buf[:r1])), nil
+		}
+		buf = make([]uint16, r1+1)
+	}
+}
+
+func stripWinExtendedPrefix(p string) string {
+	if strings.HasPrefix(p, `\\?\UNC\`) {
+		return `\\` + strings.TrimPrefix(p, `\\?\UNC\`)
+	}
+	return strings.TrimPrefix(p, `\\?\`)
 }
 
 func openNoFollowSegments(_ string, root *os.Root, _ string, parts []string, _ bool) (*os.File, fs.FileInfo, error) {

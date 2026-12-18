@@ -23,6 +23,8 @@ type MountTarget struct {
 	CanonicalPath string
 	Scope         Scope
 	FileBase      string
+	HomeDir       string
+	StateDir      string
 }
 
 type PolicyOptions struct {
@@ -226,6 +228,9 @@ func ResolveAndValidateMount(raw string, opts PolicyOptions) (MountTarget, error
 		return MountTarget{}, err
 	}
 
+	target.HomeDir = homeDir
+	target.StateDir = stateDir
+
 	if len(opts.AllowRoots) > 0 {
 		allowed, err := CanonicalizeAllowRoots(opts.AllowRoots)
 		if err != nil {
@@ -263,8 +268,13 @@ func checkStage1PolicyForOS(target MountTarget, homeDir, tempDir, stateDir, goos
 	if abs && len(segs) == 0 {
 		return NewError(CodePolicyDenied, "serving a filesystem or drive root is denied", "serve a specific project subdirectory instead")
 	}
-	if homeDir != "" && sameCanonicalPathForOS(p, homeDir, goos) {
-		return NewError(CodePolicyDenied, "serving the home directory root is denied", "serve a specific subdirectory instead")
+	if homeDir != "" {
+		if sameCanonicalPathForOS(p, homeDir, goos) {
+			return NewError(CodePolicyDenied, "serving the home directory root is denied", "serve a specific subdirectory instead")
+		}
+		if target.Scope == ScopeDir && isPathWithinForOS(homeDir, p, goos) {
+			return NewError(CodePolicyDenied, "serving an ancestor of the home directory is denied", "serve a specific project subdirectory instead")
+		}
 	}
 	if target.Scope == ScopeDir {
 		if tempDir != "" && sameCanonicalPathForOS(p, tempDir, goos) {
@@ -285,20 +295,23 @@ func checkStage1PolicyForOS(target MountTarget, homeDir, tempDir, stateDir, goos
 		}
 	}
 
-	if stateDir != "" && isPathWithinForOS(p, stateDir, goos) {
-		return NewError(CodePolicyDenied, "serving the dserve state directory is denied", "choose a directory outside the dserve state directory")
+	if stateDir != "" {
+		if isPathWithinForOS(p, stateDir, goos) {
+			return NewError(CodePolicyDenied, "serving the dserve state directory is denied", "choose a directory outside the dserve state directory")
+		}
+		if target.Scope == ScopeDir && isPathWithinForOS(stateDir, p, goos) {
+			return NewError(CodePolicyDenied, "serving a directory containing the dserve state directory is denied", "choose a directory that does not contain the dserve state directory")
+		}
 	}
 	if homeDir != "" {
-		var defaultState string
-		if goos == runtime.GOOS {
-			defaultState = canonicalizeBestEffort(filepath.Join(homeDir, ".dserve"))
-		} else if goos == "windows" {
-			defaultState = strings.TrimRight(homeDir, `\/`) + `\.dserve`
-		} else {
-			defaultState = path.Join(homeDir, ".dserve")
-		}
-		if defaultState != "" && isPathWithinForOS(p, defaultState, goos) {
-			return NewError(CodePolicyDenied, "serving ~/.dserve is denied", "choose a directory outside ~/.dserve")
+		defaultState := defaultStateDirForOS(homeDir, goos)
+		if defaultState != "" {
+			if isPathWithinForOS(p, defaultState, goos) {
+				return NewError(CodePolicyDenied, "serving ~/.dserve is denied", "choose a directory outside ~/.dserve")
+			}
+			if target.Scope == ScopeDir && isPathWithinForOS(defaultState, p, goos) {
+				return NewError(CodePolicyDenied, "serving a directory containing ~/.dserve is denied", "choose a directory outside ~/.dserve")
+			}
 		}
 	}
 
@@ -318,6 +331,52 @@ func checkStage1PolicyForOS(target MountTarget, homeDir, tempDir, stateDir, goos
 	}
 
 	return nil
+}
+
+func defaultStateDirForOS(homeDir, goos string) string {
+	if homeDir == "" {
+		return ""
+	}
+	if goos == runtime.GOOS {
+		return canonicalizeBestEffort(filepath.Join(homeDir, ".dserve"))
+	}
+	if goos == "windows" {
+		return strings.TrimRight(homeDir, `\/`) + `\.dserve`
+	}
+	return path.Join(homeDir, ".dserve")
+}
+
+// isProtectedCanonicalPathForOS checks whether a full canonical path resolved under a mount
+// violates Stage 1 protected-path exclusions (stateDir, ~/.dserve, OS system dirs, blocked
+// segments/sequences, or disallowed .gemini subtrees).
+func isProtectedCanonicalPathForOS(fullPath, homeDir, stateDir, goos string, scope Scope) bool {
+	if fullPath == "" {
+		return true
+	}
+	for _, sysDir := range osSystemDirsForOS(goos) {
+		if isPathWithinForOS(fullPath, sysDir, goos) {
+			return true
+		}
+	}
+	if stateDir != "" && isPathWithinForOS(fullPath, stateDir, goos) {
+		return true
+	}
+	if defaultState := defaultStateDirForOS(homeDir, goos); defaultState != "" && isPathWithinForOS(fullPath, defaultState, goos) {
+		return true
+	}
+	_, _, segs := splitCanonicalPath(fullPath, goos)
+	for _, seg := range segs {
+		if _, blocked := blockedSingleSegments[strings.ToLower(seg)]; blocked {
+			return true
+		}
+	}
+	if hasBlockedSegmentSequence(segs) {
+		return true
+	}
+	if containsSegment(segs, ".gemini") && !isAllowedGeminiPath(fullPath, homeDir, scope) {
+		return true
+	}
+	return false
 }
 
 // ValidateRequestRelPath performs Stage 2 validation on a slash-separated relative request path.

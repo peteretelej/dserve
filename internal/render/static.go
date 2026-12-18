@@ -264,7 +264,7 @@ func StaticHandler(pfs security.PolicyFS, opts StaticOptions) http.Handler {
 				writePolicyError(w, r, err)
 				return
 			}
-			if rel != "" && rel != pfs.FileBase {
+			if rel != "" && !pfs.MatchesFileBase(rel) {
 				http.NotFound(w, r)
 				return
 			}

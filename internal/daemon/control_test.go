@@ -304,7 +304,7 @@ func TestControlPlaneConcurrencyCap(t *testing.T) {
 		}
 	}
 
-	// The 33rd concurrent request must fail immediately with 503.
+	// The 33rd authenticated request must fail immediately with 503.
 	overflowReq := httptest.NewRequest(http.MethodGet, "http://"+expectedHost+"/_control/health", nil)
 	overflowReq.Host = expectedHost
 	overflowReq.Header.Set("Authorization", "Bearer "+token)
@@ -313,6 +313,16 @@ func TestControlPlaneConcurrencyCap(t *testing.T) {
 	if overflowRec.Code != http.StatusServiceUnavailable {
 		close(release)
 		t.Fatalf("33rd concurrent request got status %d, want 503", overflowRec.Code)
+	}
+
+	// Unauthenticated requests must be rejected before semaphore acquisition (401, not 503).
+	unauthReq := httptest.NewRequest(http.MethodGet, "http://"+expectedHost+"/_control/health", nil)
+	unauthReq.Host = expectedHost
+	unauthRec := httptest.NewRecorder()
+	handler.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		close(release)
+		t.Fatalf("unauthenticated request under full concurrency got status %d, want 401", unauthRec.Code)
 	}
 
 	close(release)

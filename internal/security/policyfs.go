@@ -15,19 +15,49 @@ import (
 const maxSymlinkHops = 40
 
 type PolicyFS struct {
-	CanonicalDir  string
-	Scope         Scope
-	FileBase      string
-	AllowDotfiles bool
+	CanonicalDir          string
+	Scope                 Scope
+	FileBase              string
+	AllowDotfiles         bool
+	HomeDir               string
+	StateDir              string
+	EnforceProtectedPaths bool
 }
 
 func NewPolicyFS(target MountTarget, allowDotfiles bool) PolicyFS {
-	return PolicyFS{
-		CanonicalDir:  target.CanonicalDir,
-		Scope:         target.Scope,
-		FileBase:      target.FileBase,
-		AllowDotfiles: allowDotfiles,
+	homeDir := target.HomeDir
+	if homeDir == "" {
+		if h, err := os.UserHomeDir(); err == nil {
+			homeDir = canonicalizeBestEffort(h)
+		}
 	}
+	stateDir := target.StateDir
+	if stateDir == "" {
+		if s, err := StateDir(); err == nil {
+			stateDir = canonicalizeBestEffort(s)
+		}
+	}
+	return PolicyFS{
+		CanonicalDir:          target.CanonicalDir,
+		Scope:                 target.Scope,
+		FileBase:              target.FileBase,
+		AllowDotfiles:         allowDotfiles,
+		HomeDir:               homeDir,
+		StateDir:              stateDir,
+		EnforceProtectedPaths: true,
+	}
+}
+
+// MatchesFileBase reports whether rel matches a single-file mount's FileBase,
+// folding case on case-insensitive filesystems (Windows and macOS).
+func (p PolicyFS) MatchesFileBase(rel string) bool {
+	if p.FileBase == "" {
+		return false
+	}
+	if isCaseInsensitiveOS(runtime.GOOS) {
+		return strings.EqualFold(rel, p.FileBase)
+	}
+	return rel == p.FileBase
 }
 
 func NewLegacyPolicyFS(dir string, allowDotfiles bool) (PolicyFS, error) {
@@ -58,20 +88,31 @@ func (p PolicyFS) openVerifiedRoot() (*os.Root, error) {
 	if p.CanonicalDir == "" {
 		return nil, ErrPolicyPathDenied
 	}
-	resolved, err := filepath.EvalSymlinks(p.CanonicalDir)
-	if err != nil || !sameCanonicalPath(resolved, p.CanonicalDir) {
-		return nil, ErrPolicyPathDenied
-	}
 	root, err := os.OpenRoot(p.CanonicalDir)
 	if err != nil {
+		return nil, ErrPolicyPathDenied
+	}
+	if err := verifyOpenedRoot(p.CanonicalDir, root); err != nil {
+		_ = root.Close()
 		return nil, ErrPolicyPathDenied
 	}
 	return root, nil
 }
 
+func (p PolicyFS) isProtectedRelPath(rel string) bool {
+	if !p.EnforceProtectedPaths {
+		return false
+	}
+	fullPath := p.CanonicalDir
+	if rel != "" && rel != "." {
+		fullPath = filepath.Join(p.CanonicalDir, filepath.FromSlash(rel))
+	}
+	return isProtectedCanonicalPathForOS(fullPath, p.HomeDir, p.StateDir, runtime.GOOS, p.Scope)
+}
+
 func (p PolicyFS) validateInTreeSymlinks(root *os.Root, norm string, allowDotfiles bool) (string, error) {
 	if p.Scope == ScopeFile {
-		if p.FileBase == "" || norm != p.FileBase {
+		if !p.MatchesFileBase(norm) {
 			return "", ErrPolicyPathDenied
 		}
 		info, err := root.Lstat(p.FileBase)
@@ -189,6 +230,9 @@ func (p PolicyFS) Open(rel string) (*os.File, fs.FileInfo, func(), error) {
 	if err := ValidateRequestRelPath(norm, p.AllowDotfiles); err != nil {
 		return nil, nil, nil, err
 	}
+	if p.isProtectedRelPath(norm) {
+		return nil, nil, nil, ErrPolicyPathDenied
+	}
 
 	root, err := p.openVerifiedRoot()
 	if err != nil {
@@ -199,6 +243,10 @@ func (p PolicyFS) Open(rel string) (*os.File, fs.FileInfo, func(), error) {
 	if err != nil {
 		_ = root.Close()
 		return nil, nil, nil, err
+	}
+	if p.isProtectedRelPath(resolvedRel) {
+		_ = root.Close()
+		return nil, nil, nil, ErrPolicyPathDenied
 	}
 
 	f, fInfo, err := openNoFollowInRoot(p.CanonicalDir, root, resolvedRel, p.Scope == ScopeFile)
@@ -223,6 +271,9 @@ func (p PolicyFS) Stat(rel string) (fs.FileInfo, error) {
 	if err := ValidateRequestRelPath(norm, p.AllowDotfiles); err != nil {
 		return nil, err
 	}
+	if p.isProtectedRelPath(norm) {
+		return nil, ErrPolicyPathDenied
+	}
 
 	root, err := p.openVerifiedRoot()
 	if err != nil {
@@ -233,6 +284,9 @@ func (p PolicyFS) Stat(rel string) (fs.FileInfo, error) {
 	resolvedRel, err := p.validateInTreeSymlinks(root, norm, p.AllowDotfiles)
 	if err != nil {
 		return nil, err
+	}
+	if p.isProtectedRelPath(resolvedRel) {
+		return nil, ErrPolicyPathDenied
 	}
 
 	info, err := root.Lstat(resolvedRel)
@@ -256,6 +310,9 @@ func (p PolicyFS) ReadDir(rel string) ([]fs.FileInfo, error) {
 	if err := ValidateRequestRelPath(norm, p.AllowDotfiles); err != nil {
 		return nil, err
 	}
+	if p.isProtectedRelPath(norm) {
+		return nil, ErrPolicyPathDenied
+	}
 
 	root, err := p.openVerifiedRoot()
 	if err != nil {
@@ -266,6 +323,9 @@ func (p PolicyFS) ReadDir(rel string) ([]fs.FileInfo, error) {
 	resolvedRel, err := p.validateInTreeSymlinks(root, norm, p.AllowDotfiles)
 	if err != nil {
 		return nil, err
+	}
+	if p.isProtectedRelPath(resolvedRel) {
+		return nil, ErrPolicyPathDenied
 	}
 
 	dirInfo, err := root.Lstat(resolvedRel)
@@ -288,11 +348,11 @@ func (p PolicyFS) ReadDir(rel string) ([]fs.FileInfo, error) {
 		if resolvedRel != "." {
 			entryRel = resolvedRel + "/" + name
 		}
-		if IsHiddenEntry(entryRel, p.AllowDotfiles) {
+		if IsHiddenEntry(entryRel, p.AllowDotfiles) || p.isProtectedRelPath(entryRel) {
 			continue
 		}
 		targetRel, err := p.validateInTreeSymlinks(root, entryRel, p.AllowDotfiles)
-		if err != nil {
+		if err != nil || p.isProtectedRelPath(targetRel) {
 			continue
 		}
 		targetInfo, err := root.Lstat(targetRel)
@@ -321,6 +381,9 @@ func (p PolicyFS) Walk(rel string, fn func(relPath string, info fs.FileInfo, ope
 	if err := ValidateRequestRelPath(norm, p.AllowDotfiles); err != nil {
 		return err
 	}
+	if p.isProtectedRelPath(norm) {
+		return ErrPolicyPathDenied
+	}
 
 	root, err := p.openVerifiedRoot()
 	if err != nil {
@@ -331,6 +394,9 @@ func (p PolicyFS) Walk(rel string, fn func(relPath string, info fs.FileInfo, ope
 	startRel, err := p.validateInTreeSymlinks(root, norm, p.AllowDotfiles)
 	if err != nil {
 		return err
+	}
+	if p.isProtectedRelPath(startRel) {
+		return ErrPolicyPathDenied
 	}
 	startInfo, err := root.Lstat(startRel)
 	if err != nil {
@@ -363,7 +429,7 @@ func (p PolicyFS) walkDir(root *os.Root, curRootRel, curSubRel string, fn func(r
 			entrySubRel = curSubRel + "/" + name
 		}
 
-		if IsHiddenEntry(entryRootRel, p.AllowDotfiles) {
+		if IsHiddenEntry(entryRootRel, p.AllowDotfiles) || p.isProtectedRelPath(entryRootRel) {
 			continue
 		}
 
@@ -374,7 +440,7 @@ func (p PolicyFS) walkDir(root *os.Root, curRootRel, curSubRel string, fn func(r
 
 		if linfo.Mode()&fs.ModeSymlink != 0 {
 			resolvedTarget, err := p.validateInTreeSymlinks(root, entryRootRel, p.AllowDotfiles)
-			if err != nil {
+			if err != nil || p.isProtectedRelPath(resolvedTarget) {
 				continue
 			}
 			tinfo, err := root.Lstat(resolvedTarget)
