@@ -1,0 +1,435 @@
+package security
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+)
+
+const maxSymlinkHops = 40
+
+type PolicyFS struct {
+	CanonicalDir  string
+	Scope         Scope
+	FileBase      string
+	AllowDotfiles bool
+}
+
+func NewPolicyFS(target MountTarget, allowDotfiles bool) PolicyFS {
+	return PolicyFS{
+		CanonicalDir:  target.CanonicalDir,
+		Scope:         target.Scope,
+		FileBase:      target.FileBase,
+		AllowDotfiles: allowDotfiles,
+	}
+}
+
+func NewLegacyPolicyFS(dir string, allowDotfiles bool) (PolicyFS, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return PolicyFS{}, fmt.Errorf("resolve legacy directory %q: %w", dir, err)
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return PolicyFS{}, fmt.Errorf("canonicalize legacy directory %q: %w", dir, err)
+	}
+	resolved = filepath.Clean(resolved)
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return PolicyFS{}, fmt.Errorf("stat legacy directory %q: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return PolicyFS{}, NewError(CodeInvalidPath, fmt.Sprintf("legacy target is not a directory: %s", dir), "pass a directory path")
+	}
+	return PolicyFS{
+		CanonicalDir:  resolved,
+		Scope:         ScopeDir,
+		AllowDotfiles: allowDotfiles,
+	}, nil
+}
+
+func (p PolicyFS) openVerifiedRoot() (*os.Root, error) {
+	if p.CanonicalDir == "" {
+		return nil, ErrPolicyPathDenied
+	}
+	resolved, err := filepath.EvalSymlinks(p.CanonicalDir)
+	if err != nil || !sameCanonicalPath(resolved, p.CanonicalDir) {
+		return nil, ErrPolicyPathDenied
+	}
+	root, err := os.OpenRoot(p.CanonicalDir)
+	if err != nil {
+		return nil, ErrPolicyPathDenied
+	}
+	return root, nil
+}
+
+func (p PolicyFS) validateInTreeSymlinks(root *os.Root, norm string, allowDotfiles bool) (string, error) {
+	if p.Scope == ScopeFile {
+		if p.FileBase == "" || norm != p.FileBase {
+			return "", ErrPolicyPathDenied
+		}
+		info, err := root.Lstat(p.FileBase)
+		if err != nil || info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return "", ErrPolicyPathDenied
+		}
+		return p.FileBase, nil
+	}
+
+	if norm == "." {
+		return ".", nil
+	}
+
+	remaining := strings.Split(norm, "/")
+	resolved := make([]string, 0, len(remaining))
+	hops := 0
+
+	for len(remaining) > 0 {
+		seg := remaining[0]
+		remaining = remaining[1:]
+
+		candidate := seg
+		if len(resolved) > 0 {
+			candidate = strings.Join(resolved, "/") + "/" + seg
+		}
+
+		info, err := root.Lstat(candidate)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return "", err
+			}
+			return "", ErrPolicyPathDenied
+		}
+
+		if info.Mode()&fs.ModeSymlink == 0 {
+			resolved = append(resolved, seg)
+			continue
+		}
+
+		hops++
+		if hops > maxSymlinkHops {
+			return "", ErrPolicyPathDenied
+		}
+
+		target, err := root.Readlink(candidate)
+		if err != nil {
+			return "", ErrPolicyPathDenied
+		}
+		if target == "" || filepath.IsAbs(target) || strings.HasPrefix(target, "/") || strings.HasPrefix(target, `\`) || filepath.VolumeName(target) != "" || strings.ContainsAny(target, "\x00:") {
+			return "", ErrPolicyPathDenied
+		}
+		if runtime.GOOS == "windows" {
+			target = filepath.ToSlash(target)
+		} else if strings.ContainsRune(target, '\\') {
+			return "", ErrPolicyPathDenied
+		}
+
+		nextParts := append([]string(nil), resolved...)
+		for _, part := range strings.Split(target, "/") {
+			switch part {
+			case "", ".":
+				continue
+			case "..":
+				if len(nextParts) == 0 {
+					return "", ErrPolicyPathDenied
+				}
+				nextParts = nextParts[:len(nextParts)-1]
+			default:
+				nextParts = append(nextParts, part)
+			}
+		}
+
+		combined := append(nextParts, remaining...)
+		if len(combined) == 0 {
+			resolved = nil
+			remaining = nil
+			break
+		}
+
+		nextRel := strings.Join(combined, "/")
+		if err := ValidateRequestRelPath(nextRel, allowDotfiles); err != nil {
+			return "", ErrPolicyPathDenied
+		}
+		resolved = nil
+		remaining = combined
+	}
+
+	if len(resolved) == 0 {
+		return ".", nil
+	}
+	return strings.Join(resolved, "/"), nil
+}
+
+func (p PolicyFS) Open(rel string) (*os.File, fs.FileInfo, func(), error) {
+	norm, err := normalizeRelPath(rel)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := ValidateRequestRelPath(norm, p.AllowDotfiles); err != nil {
+		return nil, nil, nil, err
+	}
+
+	root, err := p.openVerifiedRoot()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	resolvedRel, err := p.validateInTreeSymlinks(root, norm, p.AllowDotfiles)
+	if err != nil {
+		_ = root.Close()
+		return nil, nil, nil, err
+	}
+
+	info, err := root.Lstat(resolvedRel)
+	if err != nil {
+		_ = root.Close()
+		return nil, nil, nil, err
+	}
+	if info.Mode()&fs.ModeSymlink != 0 || (!info.Mode().IsRegular() && !info.Mode().IsDir()) {
+		_ = root.Close()
+		return nil, nil, nil, ErrPolicyPathDenied
+	}
+
+	f, err := root.Open(resolvedRel)
+	if err != nil {
+		_ = root.Close()
+		return nil, nil, nil, err
+	}
+
+	fInfo, err := f.Stat()
+	if err != nil || (!fInfo.Mode().IsRegular() && !fInfo.Mode().IsDir()) {
+		_ = f.Close()
+		_ = root.Close()
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return nil, nil, nil, ErrPolicyPathDenied
+	}
+
+	cleanup := func() {
+		_ = f.Close()
+		_ = root.Close()
+	}
+	return f, fInfo, cleanup, nil
+}
+
+func (p PolicyFS) Stat(rel string) (fs.FileInfo, error) {
+	norm, err := normalizeRelPath(rel)
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateRequestRelPath(norm, p.AllowDotfiles); err != nil {
+		return nil, err
+	}
+
+	root, err := p.openVerifiedRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	resolvedRel, err := p.validateInTreeSymlinks(root, norm, p.AllowDotfiles)
+	if err != nil {
+		return nil, err
+	}
+
+	info, err := root.Lstat(resolvedRel)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&fs.ModeSymlink != 0 || (!info.Mode().IsRegular() && !info.Mode().IsDir()) {
+		return nil, ErrPolicyPathDenied
+	}
+	return info, nil
+}
+
+func (p PolicyFS) ReadDir(rel string) ([]fs.FileInfo, error) {
+	if p.Scope == ScopeFile {
+		return nil, ErrPolicyPathDenied
+	}
+	norm, err := normalizeRelPath(rel)
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateRequestRelPath(norm, p.AllowDotfiles); err != nil {
+		return nil, err
+	}
+
+	root, err := p.openVerifiedRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	resolvedRel, err := p.validateInTreeSymlinks(root, norm, p.AllowDotfiles)
+	if err != nil {
+		return nil, err
+	}
+
+	dirInfo, err := root.Lstat(resolvedRel)
+	if err != nil {
+		return nil, err
+	}
+	if !dirInfo.IsDir() {
+		return nil, fmt.Errorf("path %q is not a directory", norm)
+	}
+
+	entries, err := readRootDirEntries(root, resolvedRel)
+	if err != nil {
+		return nil, err
+	}
+
+	result := make([]fs.FileInfo, 0, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		entryRel := name
+		if resolvedRel != "." {
+			entryRel = resolvedRel + "/" + name
+		}
+		if IsHiddenEntry(entryRel, p.AllowDotfiles) {
+			continue
+		}
+		targetRel, err := p.validateInTreeSymlinks(root, entryRel, p.AllowDotfiles)
+		if err != nil {
+			continue
+		}
+		targetInfo, err := root.Lstat(targetRel)
+		if err != nil {
+			continue
+		}
+		if targetInfo.Mode()&fs.ModeSymlink != 0 || (!targetInfo.Mode().IsRegular() && !targetInfo.Mode().IsDir()) {
+			continue
+		}
+		if targetInfo.Name() != name {
+			targetInfo = namedFileInfo{FileInfo: targetInfo, name: name}
+		}
+		result = append(result, targetInfo)
+	}
+	return result, nil
+}
+
+func (p PolicyFS) Walk(rel string, fn func(relPath string, info fs.FileInfo, open func() (*os.File, error)) error) error {
+	if p.Scope == ScopeFile {
+		return ErrPolicyPathDenied
+	}
+	norm, err := normalizeRelPath(rel)
+	if err != nil {
+		return err
+	}
+	if err := ValidateRequestRelPath(norm, p.AllowDotfiles); err != nil {
+		return err
+	}
+
+	root, err := p.openVerifiedRoot()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	startRel, err := p.validateInTreeSymlinks(root, norm, p.AllowDotfiles)
+	if err != nil {
+		return err
+	}
+	startInfo, err := root.Lstat(startRel)
+	if err != nil {
+		return err
+	}
+	if !startInfo.IsDir() {
+		return fmt.Errorf("path %q is not a directory", norm)
+	}
+
+	return p.walkDir(root, startRel, "", fn)
+}
+
+func (p PolicyFS) walkDir(root *os.Root, curRootRel, curSubRel string, fn func(relPath string, info fs.FileInfo, open func() (*os.File, error)) error) error {
+	entries, err := readRootDirEntries(root, curRootRel)
+	if err != nil {
+		return err
+	}
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int {
+		return strings.Compare(a.Name(), b.Name())
+	})
+
+	for _, entry := range entries {
+		name := entry.Name()
+		entryRootRel := name
+		if curRootRel != "." {
+			entryRootRel = curRootRel + "/" + name
+		}
+		entrySubRel := name
+		if curSubRel != "" {
+			entrySubRel = curSubRel + "/" + name
+		}
+
+		if IsHiddenEntry(entryRootRel, p.AllowDotfiles) {
+			continue
+		}
+
+		linfo, err := root.Lstat(entryRootRel)
+		if err != nil {
+			continue
+		}
+
+		if linfo.Mode()&fs.ModeSymlink != 0 {
+			resolvedTarget, err := p.validateInTreeSymlinks(root, entryRootRel, p.AllowDotfiles)
+			if err != nil {
+				continue
+			}
+			tinfo, err := root.Lstat(resolvedTarget)
+			if err != nil || !tinfo.Mode().IsRegular() {
+				// Never recurse into symlinked directories and skip non-regular targets.
+				continue
+			}
+			info := tinfo
+			if info.Name() != name {
+				info = namedFileInfo{FileInfo: info, name: name}
+			}
+			target := resolvedTarget
+			if err := fn(entrySubRel, info, func() (*os.File, error) {
+				return root.Open(target)
+			}); err != nil {
+				return err
+			}
+			continue
+		}
+
+		if linfo.IsDir() {
+			if err := p.walkDir(root, entryRootRel, entrySubRel, fn); err != nil {
+				return err
+			}
+			continue
+		}
+
+		if linfo.Mode().IsRegular() {
+			target := entryRootRel
+			if err := fn(entrySubRel, linfo, func() (*os.File, error) {
+				return root.Open(target)
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func readRootDirEntries(root *os.Root, dirRel string) ([]fs.DirEntry, error) {
+	f, err := root.Open(dirRel)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.ReadDir(-1)
+}
+
+type namedFileInfo struct {
+	fs.FileInfo
+	name string
+}
+
+func (n namedFileInfo) Name() string {
+	return n.name
+}

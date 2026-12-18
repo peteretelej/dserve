@@ -11,6 +11,8 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"github.com/peteretelej/dserve/v3/internal/tlsutil"
 )
 
 type optStringFlag struct {
@@ -326,7 +328,7 @@ func Serve(cfg *Config) error {
 		cert, key := cfg.TLS.Cert, cfg.TLS.Key
 		if cert == "" || key == "" {
 			var err error
-			cert, key, err = loadOrGenerateCert()
+			cert, key, err = tlsutil.LoadOrGenerateCert()
 			if err != nil {
 				return fmt.Errorf("TLS setup failed: %w", err)
 			}
