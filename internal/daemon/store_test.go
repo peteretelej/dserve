@@ -322,6 +322,88 @@ func TestDaemonStateAtomicRoundTripAndPIDGuardedRemove(t *testing.T) {
 	}
 }
 
+func TestRemoveDaemonStateIfOwnedConcurrentReaders(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	sampleState := DaemonState{
+		PID:         4242,
+		InstanceID:  "inst-retry",
+		Version:     "4.0.0",
+		ControlAddr: "127.0.0.1:54321",
+		DataURL:     "http://localhost:9012",
+		Token:       "tok",
+		StartedAt:   now,
+	}
+
+	t.Run("retries while open handle releases", func(t *testing.T) {
+		stateDir := t.TempDir()
+		if err := WriteDaemonState(stateDir, sampleState); err != nil {
+			t.Fatalf("WriteDaemonState: %v", err)
+		}
+
+		path := filepath.Join(stateDir, "daemon.json")
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatalf("open daemon.json: %v", err)
+		}
+		closed := make(chan struct{})
+		go func() {
+			defer close(closed)
+			time.Sleep(20 * time.Millisecond)
+			_ = f.Close()
+		}()
+		defer func() { <-closed }()
+
+		if err := RemoveDaemonStateIfOwned(stateDir, sampleState.PID); err != nil {
+			t.Fatalf("RemoveDaemonStateIfOwned with concurrent open handle: %v", err)
+		}
+		<-closed
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("daemon.json still exists after removal: err=%v", err)
+		}
+	})
+
+	t.Run("removes reliably under concurrent ReadDaemonState polling", func(t *testing.T) {
+		stateDir := t.TempDir()
+		path := filepath.Join(stateDir, "daemon.json")
+
+		for iter := 0; iter < 5; iter++ {
+			if err := WriteDaemonState(stateDir, sampleState); err != nil {
+				t.Fatalf("iter %d WriteDaemonState: %v", iter, err)
+			}
+
+			stop := make(chan struct{})
+			var wg sync.WaitGroup
+			for r := 0; r < 2; r++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						select {
+						case <-stop:
+							return
+						default:
+							_, _ = ReadDaemonState(stateDir)
+							time.Sleep(time.Millisecond)
+						}
+					}
+				}()
+			}
+
+			time.Sleep(5 * time.Millisecond)
+			err := RemoveDaemonStateIfOwned(stateDir, sampleState.PID)
+			close(stop)
+			wg.Wait()
+
+			if err != nil {
+				t.Fatalf("iter %d RemoveDaemonStateIfOwned: %v", iter, err)
+			}
+			if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("iter %d daemon.json still exists after removal: err=%v", iter, statErr)
+			}
+		}
+	})
+}
+
 func TestMountsFileRoundTripAndCorruptQuarantine(t *testing.T) {
 	stateDir := t.TempDir()
 

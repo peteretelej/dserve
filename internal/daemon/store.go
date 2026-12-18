@@ -53,7 +53,7 @@ type MountsFile struct {
 	Mounts        []mount.PersistedMount `json:"mounts"`
 }
 
-var windowsRenameBackoffs = []time.Duration{
+var windowsSharingBackoffs = []time.Duration{
 	10 * time.Millisecond,
 	20 * time.Millisecond,
 	40 * time.Millisecond,
@@ -120,20 +120,26 @@ func WriteFileAtomic(path string, data []byte) error {
 }
 
 func renameWithWindowsRetry(src, dst string) error {
+	return retryWindowsSharingOp(func() error {
+		return os.Rename(src, dst)
+	})
+}
+
+func retryWindowsSharingOp(op func() error) error {
 	var err error
 	for i := 0; ; i++ {
-		err = os.Rename(src, dst)
+		err = op()
 		if err == nil {
 			return nil
 		}
-		if i >= len(windowsRenameBackoffs) || !isWindowsRetryableRenameErr(err) {
+		if i >= len(windowsSharingBackoffs) || !isWindowsSharingError(err) {
 			return err
 		}
-		time.Sleep(windowsRenameBackoffs[i])
+		time.Sleep(windowsSharingBackoffs[i])
 	}
 }
 
-func isWindowsRetryableRenameErr(err error) bool {
+func isWindowsSharingError(err error) bool {
 	if runtime.GOOS != "windows" {
 		return false
 	}
@@ -177,21 +183,23 @@ func WriteDaemonState(stateDir string, st DaemonState) error {
 
 // RemoveDaemonStateIfOwned removes <stateDir>/daemon.json only if its recorded PID matches pid.
 func RemoveDaemonStateIfOwned(stateDir string, pid int) error {
-	st, err := ReadDaemonState(stateDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+	path := filepath.Join(stateDir, "daemon.json")
+	return retryWindowsSharingOp(func() error {
+		st, err := ReadDaemonState(stateDir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if st.PID != pid {
 			return nil
 		}
-		return err
-	}
-	if st.PID != pid {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 		return nil
-	}
-	path := filepath.Join(stateDir, "daemon.json")
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
+	})
 }
 
 // LoadMountsFile loads <stateDir>/mounts.json, generating a fresh 32-byte salt when missing
