@@ -49,6 +49,8 @@
     .preview-content img, .preview-content video { max-width: 100%; height: auto; display: block; }
     .preview-content pre { white-space: pre-wrap; word-break: break-word; max-width: 80vw; font-family: ui-monospace, monospace; font-size: 0.9rem; line-height: 1.5; }
     .preview-content iframe { border: none; }
+    .preview-pdf-bar { margin-bottom: 0.75rem; text-align: right; }
+    .preview-pdf-bar a { color: var(--link); font-weight: 600; text-decoration: underline; }
     .preview-close { position: absolute; top: 1rem; right: 1.5rem; font-size: 2.5rem; color: white; cursor: pointer; line-height: 1; }
     .preview-close:hover { color: #ccc; }
     .empty { text-align: center; padding: 3rem; color: var(--muted); }
@@ -97,15 +99,16 @@
   </div>
 
   <script>
-    const D = window.DSERVE || { files: [], path: '/', basePath: '', uploadEnabled: false, zipEnabled: false };
+    const D = window.DSERVE || { files: [], path: '/', basePath: '', actionBase: '', uploadEnabled: false, zipEnabled: false };
     const BASE = (D.basePath || '').replace(/\/+$/, '');
     const parts = (D.path || '/').split('/').filter(Boolean);
-    const encodedDirPath = '/' + parts.map(encodeURIComponent).join('/') + (parts.length ? '/' : '');
     const baseDepth = BASE.split('/').filter(Boolean).length;
     const rootRel = '../'.repeat(parts.length + baseDepth);
+    const mountRel = '../'.repeat(parts.length);
+    const actionRel = D.actionBase === 'mount' ? mountRel : rootRel;
 
     function entryUrl(name, isDir) {
-      return BASE + encodedDirPath + encodeURIComponent(name) + (isDir ? '/' : '');
+      return './' + encodeURIComponent(name) + (isDir ? '/' : '');
     }
 
     function readStorage(key) {
@@ -130,17 +133,16 @@
     // Breadcrumb
     const bc = document.getElementById('breadcrumb');
     bc.replaceChildren();
-    let bcHref = BASE + '/';
     const rootLink = document.createElement('a');
-    rootLink.setAttribute('href', bcHref);
+    rootLink.setAttribute('href', '../'.repeat(parts.length) || './');
     rootLink.textContent = 'dserve';
     bc.appendChild(rootLink);
-    parts.forEach(p => {
-      bcHref += encodeURIComponent(p) + '/';
+    parts.forEach((p, idx) => {
+      const depth = idx + 1;
       const sep = document.createElement('span');
       sep.textContent = '/';
       const a = document.createElement('a');
-      a.setAttribute('href', bcHref);
+      a.setAttribute('href', '../'.repeat(parts.length - depth) || './');
       a.textContent = p;
       bc.appendChild(sep);
       bc.appendChild(a);
@@ -271,7 +273,7 @@
         const uploading = document.createElement('p');
         uploading.textContent = 'Uploading...';
         zone.replaceChildren(uploading);
-        fetch(rootRel + '__upload?path=' + encodeURIComponent(D.path), { method: 'POST', body: formData })
+        fetch(actionRel + '__upload?path=' + encodeURIComponent(D.path), { method: 'POST', body: formData })
           .then(r => { if (!r.ok) throw new Error('Upload failed'); return r; })
           .then(() => location.reload())
           .catch(err => {
@@ -287,11 +289,11 @@
     if (D.zipEnabled) {
       const btn = document.getElementById('zip-btn');
       btn.classList.remove('hidden');
-      btn.onclick = () => { location.href = rootRel + '__zip?path=' + encodeURIComponent(D.path); };
+      btn.onclick = () => { location.href = actionRel + '__zip?path=' + encodeURIComponent(D.path); };
     }
 
-    // Preview (excludes html/htm so clicking HTML files opens the rendered page)
-    const previewExts = ['jpg','jpeg','png','gif','svg','webp','ico','bmp','mp4','webm','mp3','wav','ogg','pdf','txt','md','json','js','css','xml','yaml','yml','go','py','rs','rb','sh','ts','tsx','jsx'];
+    // Preview (excludes html/htm/md/markdown so clicking them opens the rendered page)
+    const previewExts = ['jpg','jpeg','png','gif','svg','webp','ico','bmp','mp4','webm','mp3','wav','ogg','pdf','txt','json','js','css','xml','yaml','yml','go','py','rs','rb','sh','ts','tsx','jsx'];
 
     document.getElementById('file-list').onclick = e => {
       if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
@@ -324,11 +326,20 @@
         audio.autoplay = true;
         content.replaceChildren(audio);
       } else if (ext === 'pdf') {
+        const bar = document.createElement('div');
+        bar.className = 'preview-pdf-bar';
+        const openLink = document.createElement('a');
+        openLink.setAttribute('href', url);
+        openLink.setAttribute('target', '_blank');
+        openLink.setAttribute('rel', 'noopener');
+        openLink.textContent = 'Open PDF in new tab';
+        bar.appendChild(openLink);
         const iframe = document.createElement('iframe');
+        iframe.setAttribute('sandbox', 'allow-same-origin');
         iframe.setAttribute('src', url);
         iframe.style.width = '80vw';
         iframe.style.height = '80vh';
-        content.replaceChildren(iframe);
+        content.replaceChildren(bar, iframe);
       } else {
         fetch(url)
           .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })

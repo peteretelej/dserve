@@ -155,23 +155,40 @@ func TestBASICAUTH(t *testing.T) {
 	})
 }
 
-func TestHideRootDotfiles(t *testing.T) {
-	handler := hideRootDotfiles(fakeFSHandler)
+func TestPolicyFSAllDepthDotfilesAndSecrets(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, ".hidden"), []byte("hidden"), 0644)
+	_ = os.WriteFile(filepath.Join(dir, ".env"), []byte("SECRET=1"), 0644)
+	_ = os.MkdirAll(filepath.Join(dir, ".git"), 0755)
+	_ = os.WriteFile(filepath.Join(dir, ".git", "config"), []byte("[core]"), 0644)
+	_ = os.WriteFile(filepath.Join(dir, "visible"), []byte("ok"), 0644)
+	_ = os.MkdirAll(filepath.Join(dir, "path", "to"), 0755)
+	_ = os.WriteFile(filepath.Join(dir, "path", "to", ".hidden"), []byte("nested-hidden"), 0644)
+	_ = os.WriteFile(filepath.Join(dir, "path", "to", ".env"), []byte("NESTED=1"), 0644)
+	_ = os.WriteFile(filepath.Join(dir, "path", "to", "id_rsa"), []byte("key"), 0644)
+
+	handler := newHandler(&Config{Dir: dir})
 
 	tests := []struct {
 		path       string
 		wantStatus int
 	}{
-		{"/.hidden", http.StatusForbidden},
-		{"/.git", http.StatusForbidden},
-		{"/.env", http.StatusForbidden},
+		{"/.hidden", http.StatusNotFound},
+		{"/.git", http.StatusNotFound},
+		{"/.git/config", http.StatusNotFound},
+		{"/.env", http.StatusNotFound},
+		{"/path/to/.hidden", http.StatusNotFound},
+		{"/path/to/.env", http.StatusNotFound},
+		{"/path/to/id_rsa", http.StatusNotFound},
 		{"/visible", http.StatusOK},
-		{"/path/to/.hidden", http.StatusOK}, // only root dotfiles blocked
 		{"/", http.StatusOK},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.path, func(t *testing.T) {
+			t.Parallel()
 			req := httptest.NewRequest("GET", tt.path, nil)
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, req)

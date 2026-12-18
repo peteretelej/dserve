@@ -1,4 +1,4 @@
-package main
+package render
 
 import (
 	"encoding/json"
@@ -9,10 +9,11 @@ import (
 	"net/http"
 	"os"
 	"path"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/peteretelej/dserve/v3/internal/security"
 )
 
 const maxUploadMemory int64 = 16 << 20 // 16MB in-memory cap before spilling to temp files
@@ -24,8 +25,10 @@ type uploadResponse struct {
 	Error    string `json:"error,omitempty"`
 }
 
-func uploadHandler(destDir string, maxSize int64) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// UploadHandler handles multipart file uploads confined to destDir via per-request
+// os.OpenRoot and protected against cross-site browser requests by UploadCSRFMiddleware.
+func UploadHandler(destDir string, maxSize int64) http.Handler {
+	core := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 
 		if r.Method != http.MethodPost {
@@ -86,22 +89,23 @@ func uploadHandler(destDir string, maxSize int64) http.Handler {
 			return
 		}
 
-		targetDir := destDir
+		root, err := os.OpenRoot(destDir)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(uploadResponse{Error: "failed to open destination directory"})
+			return
+		}
+		defer root.Close()
+
 		if subdir != "" {
-			targetDir = filepath.Join(destDir, filepath.FromSlash(subdir))
-			if !isWithinDir(destDir, targetDir) {
-				w.WriteHeader(http.StatusForbidden)
-				_ = json.NewEncoder(w).Encode(uploadResponse{Error: "invalid upload path"})
-				return
-			}
-			if err := os.MkdirAll(targetDir, 0755); err != nil {
+			if err := root.MkdirAll(subdir, 0755); err != nil {
 				w.WriteHeader(http.StatusInternalServerError)
 				_ = json.NewEncoder(w).Encode(uploadResponse{Error: "failed to create directory"})
 				return
 			}
 		}
 
-		dst, destPath, err := createUniqueFile(targetDir, filename)
+		dst, relPath, err := createUniqueFileInRoot(root, subdir, filename)
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			_ = json.NewEncoder(w).Encode(uploadResponse{Error: "failed to create file"})
@@ -111,14 +115,14 @@ func uploadHandler(destDir string, maxSize int64) http.Handler {
 		size, err := io.Copy(dst, file)
 		if err != nil {
 			_ = dst.Close()
-			_ = os.Remove(destPath)
+			_ = root.Remove(relPath)
 			w.WriteHeader(http.StatusInternalServerError)
 			_ = json.NewEncoder(w).Encode(uploadResponse{Error: "failed to save file"})
 			return
 		}
 
 		if err := dst.Close(); err != nil {
-			_ = os.Remove(destPath)
+			_ = root.Remove(relPath)
 			w.WriteHeader(http.StatusInternalServerError)
 			_ = json.NewEncoder(w).Encode(uploadResponse{Error: "failed to save file"})
 			return
@@ -126,26 +130,12 @@ func uploadHandler(destDir string, maxSize int64) http.Handler {
 
 		_ = json.NewEncoder(w).Encode(uploadResponse{
 			Success:  true,
-			Filename: filepath.Base(destPath),
+			Filename: path.Base(relPath),
 			Size:     size,
 		})
 	})
-}
 
-func isWithinDir(rootDir, target string) bool {
-	absRoot, err := filepath.Abs(rootDir)
-	if err != nil {
-		return false
-	}
-	absTarget, err := filepath.Abs(target)
-	if err != nil {
-		return false
-	}
-	rel, err := filepath.Rel(absRoot, absTarget)
-	if err != nil {
-		return false
-	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+	return security.UploadCSRFMiddleware(core)
 }
 
 var safeFilenameRe = regexp.MustCompile(`[^a-zA-Z0-9._-]`)
@@ -182,7 +172,7 @@ func isWindowsReservedName(name string) bool {
 		stem = stem[:i]
 	}
 	switch strings.ToUpper(stem) {
-	case "CON", "PRN", "AUX", "NUL",
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
 		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
 		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
 		return true
@@ -194,7 +184,7 @@ func cleanUploadSubdir(raw string) (string, bool) {
 	if raw == "" {
 		return "", true
 	}
-	if strings.ContainsAny(raw, "\\\x00") {
+	if strings.ContainsAny(raw, "\\\x00:") {
 		return "", false
 	}
 	trimmed := strings.Trim(raw, "/")
@@ -219,8 +209,8 @@ func cleanUploadSubdir(raw string) (string, bool) {
 	return strings.Join(cleaned, "/"), true
 }
 
-func createUniqueFile(dir, name string) (*os.File, string, error) {
-	ext := filepath.Ext(name)
+func createUniqueFileInRoot(root *os.Root, subdir, name string) (*os.File, string, error) {
+	ext := path.Ext(name)
 	base := strings.TrimSuffix(name, ext)
 
 	for i := 0; i < 1000; i++ {
@@ -228,10 +218,13 @@ func createUniqueFile(dir, name string) (*os.File, string, error) {
 		if i > 0 {
 			candidate = fmt.Sprintf("%s_%d%s", base, i, ext)
 		}
-		destPath := filepath.Join(dir, candidate)
-		f, err := os.OpenFile(destPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+		relPath := candidate
+		if subdir != "" {
+			relPath = subdir + "/" + candidate
+		}
+		f, err := root.OpenFile(relPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 		if err == nil {
-			return f, destPath, nil
+			return f, relPath, nil
 		}
 		if !errors.Is(err, os.ErrExist) {
 			return nil, "", err
@@ -240,7 +233,8 @@ func createUniqueFile(dir, name string) (*os.File, string, error) {
 	return nil, "", errors.New("too many duplicate filenames")
 }
 
-func parseSize(s string) (int64, error) {
+// ParseSize parses a positive byte size string with optional B, KB, MB, or GB suffix.
+func ParseSize(s string) (int64, error) {
 	s = strings.ToUpper(strings.TrimSpace(s))
 	if s == "" {
 		return 0, errors.New("size cannot be empty")

@@ -8,10 +8,11 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"path"
 	"strings"
 	"time"
 
+	"github.com/peteretelej/dserve/v3/internal/render"
+	"github.com/peteretelej/dserve/v3/internal/security"
 	"github.com/peteretelej/dserve/v3/internal/tlsutil"
 	"github.com/peteretelej/dserve/v3/internal/watch"
 )
@@ -215,7 +216,7 @@ func main() {
 	}
 
 	if opts.upload {
-		maxBytes, err := parseSize(opts.maxSize)
+		maxBytes, err := render.ParseSize(opts.maxSize)
 		if err != nil {
 			log.Fatalf("invalid max-size: %v", err)
 		}
@@ -261,6 +262,13 @@ func newHandler(cfg *Config) http.Handler {
 		rootDir = "."
 	}
 
+	pfs, err := security.NewLegacyPolicyFS(rootDir, cfg.Dotfiles)
+	if err != nil {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "invalid root directory", http.StatusInternalServerError)
+		})
+	}
+
 	mux := http.NewServeMux()
 
 	if cfg.LiveReload != nil {
@@ -269,42 +277,36 @@ func newHandler(cfg *Config) http.Handler {
 
 	uploadEnabled := cfg.Upload != nil
 	if uploadEnabled {
-		mux.Handle("/__upload", uploadHandler(cfg.Upload.Dir, cfg.Upload.MaxBytes))
+		mux.Handle("/__upload", render.UploadHandler(cfg.Upload.Dir, cfg.Upload.MaxBytes))
 	}
 
 	if cfg.Zip {
-		mux.Handle("/__zip", zipHandler(rootDir, cfg.Dotfiles))
+		mux.Handle("/__zip", render.ZipHandler(pfs))
 	}
 
 	if cfg.WebUI {
-		browseHandler := http.StripPrefix("/__browse", uiHandler(rootDir, "/__browse", uploadEnabled, cfg.Zip, cfg.Dotfiles))
+		browseHandler := http.StripPrefix("/__browse", render.UIHandler(pfs, render.UIOptions{
+			BasePath:       "/__browse",
+			ActionBase:     "",
+			UploadEnabled:  uploadEnabled,
+			ZipEnabled:     cfg.Zip,
+			RenderMarkdown: false,
+		}))
 		if cfg.LiveReload != nil {
 			browseHandler = watch.Middleware(browseHandler, "/__livereload", true)
 		}
 		mux.Handle("/__browse/", browseHandler)
 	}
 
-	var fsHandler http.Handler
-	if cfg.Dotfiles {
-		fsHandler = http.FileServer(http.Dir(rootDir))
-	} else {
-		fsHandler = hideRootDotfiles(http.FileServer(dotfileHidingFS{http.Dir(rootDir)}))
-	}
-
-	// Static chain from innermost to outermost:
-	// fileServer -> spaMiddleware -> watch.Middleware -> gzipMiddleware.
-	if cfg.SPA != "" {
-		fsHandler = spaMiddleware(fsHandler, rootDir, cfg.SPA, cfg.Dotfiles)
-	}
-
-	if cfg.LiveReload != nil {
-		fsHandler = watch.Middleware(fsHandler, "/__livereload", true)
-	}
-
-	if cfg.Compress {
-		fsHandler = gzipMiddleware(fsHandler)
-	}
-
+	fsHandler := render.NewMountHandler(render.MountHandlerConfig{
+		PolicyFS:       pfs,
+		RenderMarkdown: false,
+		WebUIAtRoot:    false,
+		Compress:       cfg.Compress,
+		Live:           cfg.LiveReload != nil,
+		EventsPath:     "/__livereload",
+		SPAFallback:    cfg.SPA,
+	})
 	mux.Handle("/", fsHandler)
 
 	// BasicAuth wraps the entire mux so every endpoint requires authentication.
@@ -348,52 +350,6 @@ func basicAuthMiddleware(next http.Handler, creds *AuthCreds) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
-}
-
-func hideRootDotfiles(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.ContainsAny(r.URL.Path, "\\\x00") {
-			http.Error(w, "invalid path", http.StatusBadRequest)
-			return
-		}
-		if strings.HasPrefix(path.Clean("/"+r.URL.Path), "/.") {
-			http.Error(w, "access to dotfiles in root directory is forbidden", http.StatusForbidden)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-// dotfileHidingFS wraps http.FileSystem to hide dotfiles from root directory listings
-type dotfileHidingFS struct {
-	fs http.FileSystem
-}
-
-func (dfs dotfileHidingFS) Open(name string) (http.File, error) {
-	f, err := dfs.fs.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	return dotfileHidingFile{f, name == "/" || name == ""}, nil
-}
-
-type dotfileHidingFile struct {
-	http.File
-	isRoot bool
-}
-
-func (f dotfileHidingFile) Readdir(n int) ([]os.FileInfo, error) {
-	files, err := f.File.Readdir(n)
-	if err != nil || !f.isRoot {
-		return files, err
-	}
-	filtered := files[:0]
-	for _, fi := range files {
-		if !strings.HasPrefix(fi.Name(), ".") {
-			filtered = append(filtered, fi)
-		}
-	}
-	return filtered, nil
 }
 
 type AuthCreds struct {
