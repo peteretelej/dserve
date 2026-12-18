@@ -336,6 +336,11 @@ func writePolicyError(w http.ResponseWriter, r *http.Request, err error) {
 
 func redirectToDir(w http.ResponseWriter, r *http.Request, rel string) {
 	loc := "./" + url.PathEscape(path.Base(rel)) + "/"
+	if strings.HasSuffix(r.URL.Path, "/.") {
+		loc = "./"
+	} else if strings.HasSuffix(r.URL.Path, "/..") {
+		loc = "../"
+	}
 	if r.URL.RawQuery != "" {
 		loc += "?" + r.URL.RawQuery
 	}

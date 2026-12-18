@@ -89,6 +89,12 @@ func UploadHandler(destDir string, maxSize int64) http.Handler {
 			return
 		}
 
+		if err := os.MkdirAll(destDir, 0755); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(uploadResponse{Error: "failed to prepare destination directory"})
+			return
+		}
+
 		root, err := os.OpenRoot(destDir)
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)

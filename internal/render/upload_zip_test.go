@@ -657,3 +657,43 @@ func TestZipDirectoryContents(t *testing.T) {
 		t.Errorf("missing file in zip: %s", name)
 	}
 }
+
+func TestUploadCreatesMissingDestDirForNestedUpload(t *testing.T) {
+	t.Parallel()
+
+	destDir := filepath.Join(t.TempDir(), "new-uploads")
+	h := UploadHandler(destDir, 10<<20)
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	if err := mw.WriteField("path", "nested/sub"); err != nil {
+		t.Fatal(err)
+	}
+	part, err := mw.CreateFormFile("file", "hello.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write([]byte("uploaded-bytes")); err != nil {
+		t.Fatal(err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "http://localhost:9011/__upload", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /__upload to missing destDir: got %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	got, err := os.ReadFile(filepath.Join(destDir, "nested", "sub", "hello.txt"))
+	if err != nil {
+		t.Fatalf("read uploaded file: %v", err)
+	}
+	if string(got) != "uploaded-bytes" {
+		t.Errorf("uploaded content = %q, want uploaded-bytes", string(got))
+	}
+}

@@ -871,3 +871,40 @@ func TestStaticHandlerSymlinkAliasMIMEAndMarkdown(t *testing.T) {
 		t.Errorf("GET /README.md?raw=1 Content-Type = %q, want text/markdown prefix", ct)
 	}
 }
+
+func TestStaticHandlerTrailingDotRedirectAndSPAMissingMedia404(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("<h1>SPA</h1>"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	pfs := mustLegacyPolicyFS(t, dir, false)
+	staticH := StaticHandler(pfs, StaticOptions{})
+
+	// Trailing "/." must redirect to "./" rather than "./sub/" (which resolves to /sub/sub/).
+	reqDot := httptest.NewRequest(http.MethodGet, "/sub/.", nil)
+	recDot := httptest.NewRecorder()
+	staticH.ServeHTTP(recDot, reqDot)
+	if recDot.Code != http.StatusMovedPermanently {
+		t.Fatalf("GET /sub/.: got %d, want 301", recDot.Code)
+	}
+	if loc := recDot.Header().Get("Location"); loc != "./" {
+		t.Errorf("GET /sub/. Location = %q, want ./", loc)
+	}
+
+	// SPA must return 404 for missing UI-recognized media extensions like .bmp and .mov.
+	spaH := SPAMiddleware(staticH, pfs, "index.html")
+	for _, missing := range []string{"/images/logo.bmp", "/media/intro.mov", "/audio/clip.m4a"} {
+		req := httptest.NewRequest(http.MethodGet, missing, nil)
+		rec := httptest.NewRecorder()
+		spaH.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("SPA GET %s: got %d, want 404", missing, rec.Code)
+		}
+	}
+}

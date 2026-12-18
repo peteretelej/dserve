@@ -14,16 +14,21 @@ import (
 // extensions so missing static assets return real 404s deterministically across OSes
 // without consulting OS-dependent mime.TypeByExtension.
 var extraStaticAssetExts = map[string]struct{}{
-	".zip": {},
-	".gz":  {},
-	".tar": {},
-	".rar": {},
-	".7z":  {},
-	".exe": {},
-	".dmg": {},
-	".apk": {},
-	".bin": {},
-	".eot": {},
+	".zip":  {},
+	".gz":   {},
+	".tar":  {},
+	".rar":  {},
+	".7z":   {},
+	".exe":  {},
+	".dmg":  {},
+	".apk":  {},
+	".bin":  {},
+	".eot":  {},
+	".bmp":  {},
+	".mov":  {},
+	".m4a":  {},
+	".flac": {},
+	".aac":  {},
 }
 
 func hasStaticAssetExt(rel string) bool {

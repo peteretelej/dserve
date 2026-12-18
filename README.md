@@ -22,7 +22,7 @@ npx skills add peteretelej/dserve
 
 ## Multi-Mount Daemon CLI (v4)
 
-Serve multiple directories or single files on one persistent localhost daemon (default port `9012`, auto-probing `9012..9029` when unpinned):
+Serve multiple directories or single files on one persistent localhost daemon (default port `9012`, auto-probing `9012..9029` and falling back to an ephemeral loopback port when unpinned):
 
 ```bash
 dserve up ./dist                            # Serve a directory (auto-starts daemon)
@@ -57,7 +57,7 @@ Set `DSERVE_OUTPUT=json` to default CLI output to JSON, `DSERVE_HOME` to overrid
 | `0` | Success |
 | `1` | General runtime or daemon transport error |
 | `2` | Invalid arguments, invalid path, or invalid `config.json` |
-| `3` | Target mount or path not found |
+| `3` | Target mount or path not found (`dserve down` stays idempotent and exits `0` when no active mount matches) |
 | `4` | Denied by path or HTTP security policy |
 | `5` | Conflict (name conflict, pinned port in use, or ambiguous target) |
 
@@ -100,7 +100,7 @@ Custom port and reverse-proxy (Caddy / Tailscale) setup:
 }
 ```
 
-Strict workspace confinement (`allow_roots` overrides the default blocklist and permits serving only inside listed canonical directories):
+Strict workspace confinement (`allow_roots` strictly narrows serving to listed canonical directories in addition to the built-in path denylist; it never overrides the denylist):
 
 ```json
 {
@@ -158,41 +158,43 @@ dserve --tls --tls-cert server.crt --tls-key server.key
 
 ```
 dserve -help
-  -basicauth string
-    	basic auth credentials (user:pass)
-  -compress
-    	enable gzip compression
-  -dir string
-    	directory to serve (default "./")
-  -dotfiles
-    	show and allow access to dotfiles (use with caution)
-  -live string
-    	enable live reload with watch pattern (default: * if flag present)
-  -local
-    	serve on localhost only
-  -max-size string
-    	maximum upload size (default "100MB")
-  -port int
-    	port to serve on (default 9011)
-  -spa string
-    	enable SPA mode with fallback file (default: index.html if flag present)
-  -timeout duration
-    	server timeout (default 3m0s)
-  -tls
-    	enable HTTPS
-  -tls-cert string
-    	TLS certificate file
-  -tls-key string
-    	TLS key file
-  -upload
-    	enable file uploads
-  -upload-dir string
-    	upload destination directory
-  -webui
-    	enable web UI for directory listing
-  -zip
-    	enable directory download as zip
+dserve - local HTTP file server and persistent multi-mount daemon
+
+Commands:
+  up [path] [flags]        Serve a directory or file on the local daemon (default: .)
+  ls, list [flags]         List active daemon mounts (read-only)
+  down, stop <target|--all> Stop one mount or all active mounts
+  reload <target|--all>    Trigger live reload on one mount or all active mounts
+  daemon <subcommand>      Manage the background daemon (start|stop|status|restart|logs)
+  mcp                      Start the stdio MCP server (serve, list_serves, stop_serve, reload)
+  version [--json]         Print dserve version and Go runtime information
+
+Run "dserve <command> --help" for command-specific flags.
+
+Legacy foreground mode (port 9011):
+  dserve [flags]           Serve a single directory in the foreground
+
+Legacy flags:
+  -dir string              directory to serve (default "./")
+  -port int                port to serve on (default 9011)
+  -local                   serve on localhost only
+  -basicauth string        basic auth credentials (user:pass)
+  -timeout duration        server timeout (default 3m0s)
+  -tls                     enable HTTPS
+  -tls-cert string         TLS certificate file
+  -tls-key string          TLS key file
+  -compress                enable gzip compression
+  -spa [file]              enable SPA mode with fallback file (default index.html)
+  -live [pattern]          enable live reload with watch pattern (default *)
+  -upload                  enable file uploads
+  -upload-dir string       upload destination directory
+  -max-size string         maximum upload size (default "100MB")
+  -zip                     enable directory download as zip
+  -webui                   enable web UI for directory listing
+  -dotfiles                show and allow access to dotfiles (use with caution)
 ```
+
+> Note: Legacy foreground mode hides dotfiles and common secret filenames at all directory depths by default (pass `-dotfiles` to expose them) and preserves v3 LAN ergonomics (no loopback-only `Host` gate or Stage 0/1 denylist unless running v4 daemon/MCP commands).
 
 ## Documentation
 

@@ -342,7 +342,7 @@ func NewLegacyHandler(cfg *Config) http.Handler {
 			ActionBase:     "",
 			UploadEnabled:  uploadEnabled,
 			ZipEnabled:     cfg.Zip,
-			RenderMarkdown: false,
+			RenderMarkdown: true,
 		}))
 		if cfg.LiveReload != nil {
 			browseHandler = watch.Middleware(browseHandler, "/__livereload", true)

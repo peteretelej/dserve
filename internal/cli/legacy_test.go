@@ -394,6 +394,45 @@ func TestWebUILiveReloadInjectsBrowseHTML(t *testing.T) {
 	}
 }
 
+func TestLegacyWebUIRendersMarkdownWhileRootStaysRaw(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# Legacy Doc\n\nHello **world**.\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	handler := NewLegacyHandler(&Config{
+		Dir:   dir,
+		WebUI: true,
+	})
+
+	browseReq := httptest.NewRequest(http.MethodGet, "/__browse/README.md", nil)
+	browseRec := httptest.NewRecorder()
+	handler.ServeHTTP(browseRec, browseReq)
+	if browseRec.Code != http.StatusOK {
+		t.Fatalf("GET /__browse/README.md: got %d, want 200", browseRec.Code)
+	}
+	if ct := browseRec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Errorf("GET /__browse/README.md Content-Type = %q, want text/html", ct)
+	}
+	if !strings.Contains(browseRec.Body.String(), "<strong>world</strong>") {
+		t.Errorf("GET /__browse/README.md did not render markdown HTML: %s", browseRec.Body.String())
+	}
+
+	rootReq := httptest.NewRequest(http.MethodGet, "/README.md", nil)
+	rootRec := httptest.NewRecorder()
+	handler.ServeHTTP(rootRec, rootReq)
+	if rootRec.Code != http.StatusOK {
+		t.Fatalf("GET /README.md: got %d, want 200", rootRec.Code)
+	}
+	if ct := rootRec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/markdown") {
+		t.Errorf("GET /README.md Content-Type = %q, want text/markdown", ct)
+	}
+	if strings.Contains(rootRec.Body.String(), "<strong>") {
+		t.Errorf("GET /README.md should serve raw markdown in legacy root mode")
+	}
+}
+
 func TestParseFlagsOptionalLiveAndSPA(t *testing.T) {
 	t.Parallel()
 
