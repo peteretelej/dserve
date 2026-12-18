@@ -4,7 +4,6 @@ Serve any directory. Local HTTP file server and persistent multi-mount daemon wi
 
 [![CI](https://github.com/peteretelej/dserve/actions/workflows/ci.yml/badge.svg)](https://github.com/peteretelej/dserve/actions/workflows/ci.yml)
 [![GitHub release](https://img.shields.io/github/release/peteretelej/dserve.svg)](https://github.com/peteretelej/dserve/releases)
-[![Go Report Card](https://goreportcard.com/badge/peteretelej/dserve)](https://goreportcard.com/report/peteretelej/dserve)
 [![license](https://img.shields.io/github/license/peteretelej/dserve.svg)](https://github.com/peteretelej/dserve/blob/master/LICENSE.md)
 
 ## Install
