@@ -205,6 +205,7 @@ func TestStage1ResolveAndValidateMount(t *testing.T) {
 		fakeState,
 		filepath.Join(fakeState, "certs"),
 		filepath.Join(fakeHome, "projects", "app"),
+		filepath.Join(fakeHome, "projects", "app", ".dserve"),
 		filepath.Join(fakeHome, "projects", "app", ".git", "objects"),
 		filepath.Join(fakeHome, ".ssh"),
 		filepath.Join(fakeHome, ".aws"),
@@ -265,6 +266,7 @@ func TestStage1ResolveAndValidateMount(t *testing.T) {
 		{"temp .pem file", tempPem},
 		{"state dir", fakeState},
 		{"state dir child", filepath.Join(fakeState, "certs")},
+		{"nested .dserve segment", filepath.Join(fakeHome, "projects", "app", ".dserve")},
 		{"git dir", filepath.Join(fakeHome, "projects", "app", ".git")},
 		{"git subdir", filepath.Join(fakeHome, "projects", "app", ".git", "objects")},
 		{".ssh", filepath.Join(fakeHome, ".ssh")},
@@ -303,6 +305,13 @@ func TestStage1ResolveAndValidateMount(t *testing.T) {
 		denied = append(denied,
 			struct{ name, path string }{"root fs", "/"},
 			struct{ name, path string }{"/etc", "/etc"},
+		)
+	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		denied = append(denied,
+			struct{ name, path string }{"case-variant home", filepath.Join(sandbox, "HOME")},
+			struct{ name, path string }{"case-variant temp root", filepath.Join(sandbox, "TMP")},
+			struct{ name, path string }{"case-variant .dserve", filepath.Join(fakeHome, ".DSERVE")},
 		)
 	}
 
@@ -393,6 +402,212 @@ func TestStage1ResolveAndValidateMount(t *testing.T) {
 			if _, err := ResolveAndValidateMount(insideApp, badOpts); CodeOf(err) != CodeConfigInvalid {
 				t.Errorf("bad AllowRoots %v: got %v (code %q), want CONFIG_INVALID", bad, err, CodeOf(err))
 			}
+		}
+	})
+}
+
+func TestStage1PathMatchingForOS(t *testing.T) {
+	t.Parallel()
+
+	sameCases := []struct {
+		name string
+		goos string
+		a    string
+		b    string
+		want bool
+	}{
+		{"darwin exact case variant", "darwin", "/Users/Alice", "/Users/alice", true},
+		{"darwin trailing slash", "darwin", "/Users/alice/.DSERVE/", "/Users/alice/.dserve", true},
+		{"darwin private tmp upper", "darwin", "/PRIVATE/TMP", "/private/tmp", true},
+		{"darwin different leaf", "darwin", "/private/tmp2", "/private/tmp", false},
+		{"linux case sensitive", "linux", "/Users/Alice", "/Users/alice", false},
+		{"linux exact match", "linux", "/private/tmp", "/private/tmp/", true},
+		{"windows drive and slash fold", "windows", `c:/users/alice`, `C:\Users\Alice\`, true},
+		{"windows different drive", "windows", `D:\Users\Alice`, `C:\Users\Alice`, false},
+		{"windows unc case fold", "windows", `\\SERVER\SHARE`, `\\server\share\`, true},
+		{"empty mismatch", "darwin", "", ".", false},
+	}
+	for _, tc := range sameCases {
+		t.Run("same_"+tc.name, func(t *testing.T) {
+			if got := sameCanonicalPathForOS(tc.a, tc.b, tc.goos); got != tc.want {
+				t.Errorf("sameCanonicalPathForOS(%q, %q, %q) = %v, want %v", tc.a, tc.b, tc.goos, got, tc.want)
+			}
+		})
+	}
+
+	withinCases := []struct {
+		name   string
+		goos   string
+		target string
+		root   string
+		want   bool
+	}{
+		{"darwin exact state dir case fold", "darwin", "/Users/alice/.DSERVE", "/Users/alice/.dserve", true},
+		{"darwin nested state dir case fold", "darwin", "/Users/alice/.DSERVE/daemon.json", "/Users/alice/.dserve", true},
+		{"darwin system dir case fold", "darwin", "/ETC/passwd", "/etc", true},
+		{"darwin private etc case fold", "darwin", "/private/ETC/hosts", "/private/etc", true},
+		{"darwin System lowercase", "darwin", "/system/Library", "/System", true},
+		{"darwin Library lowercase", "darwin", "/library/Preferences", "/Library", true},
+		{"darwin no partial segment match etc2", "darwin", "/etc2", "/etc", false},
+		{"darwin no partial segment match etc2 child", "darwin", "/etc2/hosts", "/etc", false},
+		{"darwin no partial segment match private etc2", "darwin", "/private/etc2", "/private/etc", false},
+		{"darwin no partial segment match System2", "darwin", "/System2/foo", "/System", false},
+		{"darwin no partial segment match .dserve-backup", "darwin", "/Users/alice/.dserve-backup", "/Users/alice/.dserve", false},
+		{"darwin absolute inside root", "darwin", "/Users/alice", "/", true},
+		{"darwin relative not inside absolute root", "darwin", "etc/passwd", "/etc", false},
+		{"darwin relative parent escape", "darwin", "../etc", ".", false},
+		{"darwin double parent escape", "darwin", "../..", "..", false},
+		{"linux case sensitive denied match", "linux", "/ETC/passwd", "/etc", false},
+		{"linux exact match", "linux", "/etc/passwd", "/etc", true},
+		{"linux no partial segment match", "linux", "/etc2", "/etc", false},
+		{"linux literal backslash stays single segment", "linux", `/etc\foo`, "/etc", false},
+		{"windows case fold subdir", "windows", `c:\windows\system32`, `C:\Windows`, true},
+		{"windows no partial segment match", "windows", `C:\Windows2\system32`, `C:\Windows`, false},
+		{"windows different drive", "windows", `D:\Windows\system32`, `C:\Windows`, false},
+		{"windows unc within share", "windows", `\\SERVER\SHARE\dir\file.txt`, `\\server\share`, true},
+		{"windows unc different share prefix", "windows", `\\server\share2\dir`, `\\server\share`, false},
+	}
+	for _, tc := range withinCases {
+		t.Run("within_"+tc.name, func(t *testing.T) {
+			if got := isPathWithinForOS(tc.target, tc.root, tc.goos); got != tc.want {
+				t.Errorf("isPathWithinForOS(%q, %q, %q) = %v, want %v", tc.target, tc.root, tc.goos, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStage1MacOSCaseFoldingAndTempPolicy(t *testing.T) {
+	t.Parallel()
+
+	for _, goos := range []string{"darwin", "linux"} {
+		sysDirs := osSystemDirsForOS(goos)
+		hasPrivateEtc := false
+		hasPrivateVarRun := false
+		for _, d := range sysDirs {
+			if d == "/private/tmp" {
+				t.Errorf("osSystemDirsForOS(%q) must not include /private/tmp", goos)
+			}
+			if d == "/private/etc" {
+				hasPrivateEtc = true
+			}
+			if d == "/private/var/run" {
+				hasPrivateVarRun = true
+			}
+		}
+		if !hasPrivateEtc || !hasPrivateVarRun {
+			t.Errorf("osSystemDirsForOS(%q) missing /private/etc or /private/var/run: %v", goos, sysDirs)
+		}
+	}
+
+	darwinHome := "/Users/alice"
+	darwinTemp := "/private/var/folders/ab/cd/T"
+	darwinState := "/Users/alice/custom-state"
+
+	dirTarget := func(p string) MountTarget {
+		return MountTarget{CanonicalDir: p, CanonicalPath: p, Scope: ScopeDir}
+	}
+	fileTarget := func(dir, base string) MountTarget {
+		return MountTarget{CanonicalDir: dir, CanonicalPath: dir + "/" + base, Scope: ScopeFile, FileBase: base}
+	}
+
+	darwinDenied := []struct {
+		name     string
+		target   MountTarget
+		homeDir  string
+		tempDir  string
+		stateDir string
+		wantMsg  string
+	}{
+		{"home case variant", dirTarget("/Users/Alice"), darwinHome, darwinTemp, darwinState, "home directory root"},
+		{"home upper case", dirTarget("/USERS/ALICE"), darwinHome, darwinTemp, darwinState, "home directory root"},
+		{"stateDir case variant dir", dirTarget("/Users/alice/CUSTOM-STATE"), darwinHome, darwinTemp, darwinState, "dserve state directory"},
+		{"stateDir case variant file", fileTarget("/Users/alice/CUSTOM-STATE", "daemon.json"), darwinHome, darwinTemp, darwinState, "dserve state directory"},
+		{"default ~/.dserve case variant dir", dirTarget("/Users/alice/.DSERVE"), darwinHome, darwinTemp, darwinState, "~/.dserve"},
+		{"default ~/.dserve case variant file", fileTarget("/Users/alice/.DSERVE", "mounts.json"), darwinHome, darwinTemp, darwinState, "~/.dserve"},
+		{"default ~/.dserve mixed home case", fileTarget("/Users/Alice/.dserve", "daemon.json"), darwinHome, darwinTemp, darwinState, "~/.dserve"},
+		{"nested .dserve segment defense in depth", dirTarget("/workspace/project/.dserve"), "", darwinTemp, "/var/lib/dserve-state", ".dserve"},
+		{"nested .DSERVE segment defense in depth", fileTarget("/workspace/project/.DSERVE", "daemon.json"), "", darwinTemp, "/var/lib/dserve-state", ".DSERVE"},
+		{"darwin tempDir root", dirTarget(darwinTemp), darwinHome, darwinTemp, darwinState, "OS temp directory root"},
+		{"darwin tempDir case variant", dirTarget("/PRIVATE/VAR/FOLDERS/AB/CD/T"), darwinHome, darwinTemp, darwinState, "OS temp directory root"},
+		{"/tmp root dir", dirTarget("/tmp"), darwinHome, darwinTemp, darwinState, "OS temp directory root"},
+		{"/TMP case variant root dir", dirTarget("/TMP"), darwinHome, darwinTemp, darwinState, "OS temp directory root"},
+		{"/private/tmp root dir", dirTarget("/private/tmp"), darwinHome, darwinTemp, darwinState, "OS temp directory root"},
+		{"/PRIVATE/TMP case variant root dir", dirTarget("/PRIVATE/TMP"), darwinHome, darwinTemp, darwinState, "OS temp directory root"},
+		{"/Private/Tmp mixed case root dir", dirTarget("/Private/Tmp"), darwinHome, darwinTemp, darwinState, "OS temp directory root"},
+		{"/system lowercase", dirTarget("/system"), darwinHome, darwinTemp, darwinState, "OS system directories"},
+		{"/SYSTEM/Library", dirTarget("/SYSTEM/Library"), darwinHome, darwinTemp, darwinState, "OS system directories"},
+		{"/library lowercase", dirTarget("/library"), darwinHome, darwinTemp, darwinState, "OS system directories"},
+		{"/ETC uppercase", dirTarget("/ETC"), darwinHome, darwinTemp, darwinState, "OS system directories"},
+		{"/ETC/passwd", fileTarget("/ETC", "passwd"), darwinHome, darwinTemp, darwinState, "OS system directories"},
+		{"/private/ETC", dirTarget("/private/ETC"), darwinHome, darwinTemp, darwinState, "OS system directories"},
+		{"/PRIVATE/ETC/hosts", fileTarget("/PRIVATE/ETC", "hosts"), darwinHome, darwinTemp, darwinState, "OS system directories"},
+		{"/PRIVATE/VAR/RUN", dirTarget("/PRIVATE/VAR/RUN"), darwinHome, darwinTemp, darwinState, "OS system directories"},
+		{"secret file in /private/tmp", fileTarget("/private/tmp", ".env"), darwinHome, darwinTemp, darwinState, "file security policy"},
+		{"blocked .DSERVE under /private/tmp", dirTarget("/private/tmp/reports/.DSERVE"), darwinHome, darwinTemp, darwinState, ".DSERVE"},
+	}
+
+	for _, tc := range darwinDenied {
+		t.Run("darwin_deny_"+tc.name, func(t *testing.T) {
+			err := checkStage1PolicyForOS(tc.target, tc.homeDir, tc.tempDir, tc.stateDir, "darwin")
+			if CodeOf(err) != CodePolicyDenied {
+				t.Fatalf("checkStage1PolicyForOS(%q, darwin) = %v (code %q), want POLICY_DENIED", tc.target.CanonicalPath, err, CodeOf(err))
+			}
+			if !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Errorf("error %q does not contain %q", err.Error(), tc.wantMsg)
+			}
+		})
+	}
+
+	darwinAllowed := []struct {
+		name   string
+		target MountTarget
+	}{
+		{"case-variant home subdir", dirTarget("/Users/Alice/projects/app")},
+		{"darwin tempDir subdir", dirTarget("/private/var/folders/ab/cd/T/reports")},
+		{"/private/tmp subdir", dirTarget("/private/tmp/reports")},
+		{"/private/tmp nested file", fileTarget("/private/tmp/preview", "index.html")},
+		{"/private/tmp direct file", fileTarget("/private/tmp", "report.html")},
+		{"/tmp subdir", dirTarget("/tmp/reports")},
+		{"/tmp nested file", fileTarget("/tmp/preview", "index.html")},
+		{"non-system /etc2 prefix", dirTarget("/etc2")},
+		{"non-system /private/etc2 prefix", dirTarget("/private/etc2")},
+		{"non-system /System2 prefix", dirTarget("/System2/app")},
+	}
+
+	for _, tc := range darwinAllowed {
+		t.Run("darwin_allow_"+tc.name, func(t *testing.T) {
+			if err := checkStage1PolicyForOS(tc.target, darwinHome, darwinTemp, darwinState, "darwin"); err != nil {
+				t.Errorf("checkStage1PolicyForOS(%q, darwin) unexpected error: %v", tc.target.CanonicalPath, err)
+			}
+		})
+	}
+
+	t.Run("linux temp roots and case sensitivity", func(t *testing.T) {
+		linuxHome := "/home/alice"
+		linuxTemp := "/var/tmp/custom"
+		linuxState := "/home/alice/alt-state"
+
+		for _, root := range []string{"/tmp", "/private/tmp", linuxTemp} {
+			err := checkStage1PolicyForOS(dirTarget(root), linuxHome, linuxTemp, linuxState, "linux")
+			if CodeOf(err) != CodePolicyDenied || !strings.Contains(err.Error(), "OS temp directory root") {
+				t.Errorf("linux temp root %q = %v, want POLICY_DENIED (OS temp directory root)", root, err)
+			}
+		}
+
+		for _, okTarget := range []MountTarget{
+			dirTarget("/tmp/reports"),
+			dirTarget("/private/tmp/reports"),
+			fileTarget("/private/tmp/preview", "index.html"),
+			dirTarget("/home/alice/ALT-STATE"),
+			dirTarget("/ETC"),
+		} {
+			if err := checkStage1PolicyForOS(okTarget, linuxHome, linuxTemp, linuxState, "linux"); err != nil {
+				t.Errorf("linux target %q unexpected error: %v", okTarget.CanonicalPath, err)
+			}
+		}
+
+		if err := checkStage1PolicyForOS(dirTarget("/home/alice/.DSERVE"), linuxHome, linuxTemp, linuxState, "linux"); CodeOf(err) != CodePolicyDenied {
+			t.Errorf("linux .DSERVE segment = %v, want POLICY_DENIED", err)
 		}
 	})
 }

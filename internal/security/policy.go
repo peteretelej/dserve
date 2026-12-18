@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -72,6 +73,7 @@ var blockedSingleSegments = map[string]struct{}{
 	".npmrc":   {},
 	".netrc":   {},
 	".docker":  {},
+	".dserve":  {},
 	".claude":  {},
 	".copilot": {},
 	".codex":   {},
@@ -245,6 +247,10 @@ func ResolveAndValidateMount(raw string, opts PolicyOptions) (MountTarget, error
 }
 
 func checkStage1Policy(target MountTarget, homeDir, tempDir, stateDir string) error {
+	return checkStage1PolicyForOS(target, homeDir, tempDir, stateDir, runtime.GOOS)
+}
+
+func checkStage1PolicyForOS(target MountTarget, homeDir, tempDir, stateDir, goos string) error {
 	p := target.CanonicalPath
 
 	if target.Scope == ScopeFile {
@@ -253,33 +259,49 @@ func checkStage1Policy(target MountTarget, homeDir, tempDir, stateDir string) er
 		}
 	}
 
-	if isFilesystemRoot(p) {
+	_, abs, segs := splitCanonicalPath(p, goos)
+	if abs && len(segs) == 0 {
 		return NewError(CodePolicyDenied, "serving a filesystem or drive root is denied", "serve a specific project subdirectory instead")
 	}
-	if homeDir != "" && sameCanonicalPath(p, homeDir) {
+	if homeDir != "" && sameCanonicalPathForOS(p, homeDir, goos) {
 		return NewError(CodePolicyDenied, "serving the home directory root is denied", "serve a specific subdirectory instead")
 	}
-	if target.Scope == ScopeDir && tempDir != "" && sameCanonicalPath(p, tempDir) {
-		return NewError(CodePolicyDenied, "serving the OS temp directory root is denied", "serve a specific subdirectory or file inside temp")
+	if target.Scope == ScopeDir {
+		if tempDir != "" && sameCanonicalPathForOS(p, tempDir, goos) {
+			return NewError(CodePolicyDenied, "serving the OS temp directory root is denied", "serve a specific subdirectory or file inside temp")
+		}
+		if goos != "windows" {
+			for _, tmpRoot := range posixTempRootsForOS(goos) {
+				if sameCanonicalPathForOS(p, tmpRoot, goos) {
+					return NewError(CodePolicyDenied, "serving the OS temp directory root is denied", "serve a specific subdirectory or file inside temp")
+				}
+			}
+		}
 	}
 
-	for _, sysDir := range osSystemDirs() {
-		if isPathWithin(p, sysDir) {
+	for _, sysDir := range osSystemDirsForOS(goos) {
+		if isPathWithinForOS(p, sysDir, goos) {
 			return NewError(CodePolicyDenied, "serving OS system directories is denied", "choose a workspace or user project directory")
 		}
 	}
 
-	if stateDir != "" && isPathWithin(p, stateDir) {
+	if stateDir != "" && isPathWithinForOS(p, stateDir, goos) {
 		return NewError(CodePolicyDenied, "serving the dserve state directory is denied", "choose a directory outside the dserve state directory")
 	}
 	if homeDir != "" {
-		defaultState := canonicalizeBestEffort(filepath.Join(homeDir, ".dserve"))
-		if defaultState != "" && isPathWithin(p, defaultState) {
+		var defaultState string
+		if goos == runtime.GOOS {
+			defaultState = canonicalizeBestEffort(filepath.Join(homeDir, ".dserve"))
+		} else if goos == "windows" {
+			defaultState = strings.TrimRight(homeDir, `\/`) + `\.dserve`
+		} else {
+			defaultState = path.Join(homeDir, ".dserve")
+		}
+		if defaultState != "" && isPathWithinForOS(p, defaultState, goos) {
 			return NewError(CodePolicyDenied, "serving ~/.dserve is denied", "choose a directory outside ~/.dserve")
 		}
 	}
 
-	segs := pathSegments(p)
 	for _, seg := range segs {
 		lower := strings.ToLower(seg)
 		if _, blocked := blockedSingleSegments[lower]; blocked {
@@ -425,18 +447,20 @@ func isAllowedGeminiPath(canonical, homeDir string, scope Scope) bool {
 	return false
 }
 
-func osSystemDirs() []string {
+func osSystemDirsForOS(goos string) []string {
 	var raw []string
-	if runtime.GOOS == "windows" {
+	if goos == "windows" {
 		raw = []string{
 			`C:\Windows`,
 			`C:\ProgramData`,
 			`C:\Program Files`,
 			`C:\Program Files (x86)`,
 		}
-		for _, env := range []string{"SystemRoot", "WINDIR", "ProgramData", "ProgramFiles", "ProgramFiles(x86)"} {
-			if val := strings.TrimSpace(os.Getenv(env)); val != "" {
-				raw = append(raw, val)
+		if goos == runtime.GOOS {
+			for _, env := range []string{"SystemRoot", "WINDIR", "ProgramData", "ProgramFiles", "ProgramFiles(x86)"} {
+				if val := strings.TrimSpace(os.Getenv(env)); val != "" {
+					raw = append(raw, val)
+				}
 			}
 		}
 	} else {
@@ -449,18 +473,36 @@ func osSystemDirs() []string {
 			"/var/run",
 			"/private/etc",
 			"/private/var/run",
-			"/private/tmp",
 			"/System",
 			"/Library",
 		}
 	}
+	if goos != runtime.GOOS {
+		return raw
+	}
 	dirs := make([]string, 0, len(raw))
 	for _, d := range raw {
-		if c := canonicalizeBestEffort(d); c != "" {
+		dirs = append(dirs, d)
+		if c := canonicalizeBestEffort(d); c != "" && !sameCanonicalPathForOS(c, d, goos) {
 			dirs = append(dirs, c)
 		}
 	}
 	return dirs
+}
+
+func posixTempRootsForOS(goos string) []string {
+	raw := []string{"/tmp", "/private/tmp"}
+	if goos != runtime.GOOS {
+		return raw
+	}
+	roots := make([]string, 0, len(raw))
+	for _, d := range raw {
+		roots = append(roots, d)
+		if c := canonicalizeBestEffort(d); c != "" && !sameCanonicalPathForOS(c, d, goos) {
+			roots = append(roots, c)
+		}
+	}
+	return roots
 }
 
 func canonicalizeBestEffort(p string) string {
@@ -497,40 +539,113 @@ func canonicalizeBestEffort(p string) string {
 	}
 }
 
-func isFilesystemRoot(p string) bool {
-	cleaned := filepath.Clean(p)
-	return filepath.Dir(cleaned) == cleaned
+func isCaseInsensitiveOS(goos string) bool {
+	return goos == "windows" || goos == "darwin"
 }
 
 func sameCanonicalPath(a, b string) bool {
-	ca := filepath.Clean(a)
-	cb := filepath.Clean(b)
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(ca, cb)
+	return sameCanonicalPathForOS(a, b, runtime.GOOS)
+}
+
+func sameCanonicalPathForOS(a, b, goos string) bool {
+	if a == "" || b == "" {
+		return a == b
 	}
-	return ca == cb
+	volA, absA, segsA := splitCanonicalPath(a, goos)
+	volB, absB, segsB := splitCanonicalPath(b, goos)
+	if absA != absB || len(segsA) != len(segsB) {
+		return false
+	}
+	fold := isCaseInsensitiveOS(goos)
+	if !equalPathToken(volA, volB, fold) {
+		return false
+	}
+	for i := range segsA {
+		if !equalPathToken(segsA[i], segsB[i], fold) {
+			return false
+		}
+	}
+	return true
 }
 
 func isPathWithin(target, root string) bool {
+	return isPathWithinForOS(target, root, runtime.GOOS)
+}
+
+func isPathWithinForOS(target, root, goos string) bool {
 	if target == "" || root == "" {
 		return false
 	}
-	ct := filepath.Clean(target)
-	cr := filepath.Clean(root)
-	if sameCanonicalPath(ct, cr) {
-		return true
-	}
-	rel, err := filepath.Rel(cr, ct)
-	if err != nil {
+	volT, absT, segsT := splitCanonicalPath(target, goos)
+	volR, absR, segsR := splitCanonicalPath(root, goos)
+	if absT != absR || len(segsT) < len(segsR) {
 		return false
 	}
-	if rel == "." {
-		return true
+	fold := isCaseInsensitiveOS(goos)
+	if !equalPathToken(volT, volR, fold) {
+		return false
 	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	for i := range segsR {
+		if !equalPathToken(segsT[i], segsR[i], fold) {
+			return false
+		}
+	}
+	if len(segsT) > len(segsR) && segsT[len(segsR)] == ".." {
 		return false
 	}
 	return true
+}
+
+func equalPathToken(a, b string, caseInsensitive bool) bool {
+	if caseInsensitive {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func splitCanonicalPath(p, goos string) (vol string, abs bool, segs []string) {
+	var cleaned string
+	if goos == "windows" {
+		s := strings.ReplaceAll(p, `\`, "/")
+		switch {
+		case strings.HasPrefix(s, "//"):
+			if host, rest, ok := strings.Cut(s[2:], "/"); ok && host != "" {
+				if share, tail, hasTail := strings.Cut(rest, "/"); share != "" {
+					vol = "//" + host + "/" + share
+					abs = true
+					if !hasTail || tail == "" {
+						cleaned = "/"
+					} else {
+						cleaned = path.Clean("/" + tail)
+					}
+				}
+			}
+			if vol == "" {
+				abs = true
+				cleaned = path.Clean(s)
+			}
+		case len(s) >= 2 && isASCIIAlpha(s[0]) && s[1] == ':':
+			vol = s[:2]
+			rest := s[2:]
+			abs = strings.HasPrefix(rest, "/")
+			if rest == "" {
+				cleaned = "."
+			} else {
+				cleaned = path.Clean(rest)
+			}
+		default:
+			abs = strings.HasPrefix(s, "/")
+			cleaned = path.Clean(s)
+		}
+	} else {
+		abs = strings.HasPrefix(p, "/")
+		cleaned = path.Clean(p)
+	}
+
+	if cleaned == "/" || cleaned == "." {
+		return vol, abs, nil
+	}
+	return vol, abs, strings.Split(strings.TrimPrefix(cleaned, "/"), "/")
 }
 
 func hasWindowsDrivePrefix(p string) bool {
@@ -549,12 +664,6 @@ func splitAnyPathSep(p string) []string {
 	return strings.FieldsFunc(p, func(r rune) bool {
 		return r == '/' || r == '\\'
 	})
-}
-
-func pathSegments(p string) []string {
-	vol := filepath.VolumeName(p)
-	rest := strings.TrimPrefix(p, vol)
-	return splitAnyPathSep(rest)
 }
 
 func containsSegment(segs []string, name string) bool {
