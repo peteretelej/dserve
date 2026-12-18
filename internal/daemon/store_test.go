@@ -1,0 +1,537 @@
+package daemon
+
+import (
+	"bytes"
+	"encoding/hex"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/peteretelej/dserve/v3/internal/mount"
+	"github.com/peteretelej/dserve/v3/internal/security"
+)
+
+func TestLoadConfigMissingDefaultsAndReadOnly(t *testing.T) {
+	t.Setenv("DSERVE_PORT", "")
+	stateDir := filepath.Join(t.TempDir(), "state-does-not-exist")
+
+	cfg, err := LoadConfig(stateDir, 0, false)
+	if err != nil {
+		t.Fatalf("LoadConfig missing file: unexpected error: %v", err)
+	}
+	if cfg.Port != 9012 {
+		t.Fatalf("Port = %d, want 9012", cfg.Port)
+	}
+	if cfg.PortPinned {
+		t.Fatalf("PortPinned = true, want false")
+	}
+	if cfg.Host != "localhost" {
+		t.Fatalf("Host = %q, want localhost", cfg.Host)
+	}
+	if cfg.MaxMounts != 100 {
+		t.Fatalf("MaxMounts = %d, want 100", cfg.MaxMounts)
+	}
+	if len(cfg.AllowedHosts) != 0 || cfg.PublicBaseURL != "" || len(cfg.AllowRoots) != 0 {
+		t.Fatalf("unexpected non-empty optional fields: %+v", cfg)
+	}
+	if _, err := os.Stat(stateDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("LoadConfig must not create stateDir or config.json, stat err = %v", err)
+	}
+}
+
+func TestLoadConfigValidFullAndUnmodified(t *testing.T) {
+	t.Setenv("DSERVE_PORT", "")
+	stateDir := t.TempDir()
+	allowRoot := t.TempDir()
+	resolvedRoot, err := filepath.EvalSymlinks(allowRoot)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	resolvedRoot = filepath.Clean(resolvedRoot)
+
+	rawJSON := `{
+  "schema_version": 1,
+  "port": 9055,
+  "host": "127.0.0.1",
+  "allowed_hosts": ["preview.example.com", "alt.local:8443", "[::1]:9055"],
+  "public_base_url": "https://preview.example.com/dserve",
+  "allow_roots": [` + strconvQuoteForTest(allowRoot) + `],
+  "max_mounts": 250,
+  "tls": {
+    "enabled": true,
+    "cert": "/etc/ssl/cert.pem",
+    "key": "/etc/ssl/key.pem"
+  }
+}`
+	cfgPath := filepath.Join(stateDir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(rawJSON), 0600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+
+	cfg, err := LoadConfig(stateDir, 0, false)
+	if err != nil {
+		t.Fatalf("LoadConfig valid: %v", err)
+	}
+	if cfg.Port != 9055 || !cfg.PortPinned {
+		t.Fatalf("Port=%d PortPinned=%v, want 9055 true", cfg.Port, cfg.PortPinned)
+	}
+	if cfg.Host != "127.0.0.1" {
+		t.Fatalf("Host=%q, want 127.0.0.1", cfg.Host)
+	}
+	if cfg.MaxMounts != 250 {
+		t.Fatalf("MaxMounts=%d, want 250", cfg.MaxMounts)
+	}
+	if cfg.PublicBaseURL != "https://preview.example.com/dserve" {
+		t.Fatalf("PublicBaseURL=%q", cfg.PublicBaseURL)
+	}
+	if len(cfg.AllowRoots) != 1 || cfg.AllowRoots[0] != resolvedRoot {
+		t.Fatalf("AllowRoots=%v, want [%s]", cfg.AllowRoots, resolvedRoot)
+	}
+	if !cfg.TLS.Enabled || cfg.TLS.Cert != "/etc/ssl/cert.pem" || cfg.TLS.Key != "/etc/ssl/key.pem" {
+		t.Fatalf("TLS=%+v", cfg.TLS)
+	}
+
+	afterBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read config.json after LoadConfig: %v", err)
+	}
+	if string(afterBytes) != rawJSON {
+		t.Fatalf("LoadConfig mutated config.json")
+	}
+}
+
+func TestLoadConfigPortPinningPrecedence(t *testing.T) {
+	stateDir := t.TempDir()
+	cfgPath := filepath.Join(stateDir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"port": 9020}`), 0600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+
+	t.Run("config port pins", func(t *testing.T) {
+		t.Setenv("DSERVE_PORT", "")
+		cfg, err := LoadConfig(stateDir, 0, false)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if cfg.Port != 9020 || !cfg.PortPinned {
+			t.Fatalf("got Port=%d Pinned=%v, want 9020 true", cfg.Port, cfg.PortPinned)
+		}
+	})
+
+	t.Run("DSERVE_PORT overrides config port", func(t *testing.T) {
+		t.Setenv("DSERVE_PORT", "9030")
+		cfg, err := LoadConfig(stateDir, 0, false)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if cfg.Port != 9030 || !cfg.PortPinned {
+			t.Fatalf("got Port=%d Pinned=%v, want 9030 true", cfg.Port, cfg.PortPinned)
+		}
+	})
+
+	t.Run("flag port overrides DSERVE_PORT and config port", func(t *testing.T) {
+		t.Setenv("DSERVE_PORT", "9030")
+		cfg, err := LoadConfig(stateDir, 9040, true)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if cfg.Port != 9040 || !cfg.PortPinned {
+			t.Fatalf("got Port=%d Pinned=%v, want 9040 true", cfg.Port, cfg.PortPinned)
+		}
+	})
+
+	t.Run("invalid DSERVE_PORT fails closed", func(t *testing.T) {
+		t.Setenv("DSERVE_PORT", "not-a-port")
+		_, err := LoadConfig(stateDir, 0, false)
+		if security.CodeOf(err) != security.CodeConfigInvalid {
+			t.Fatalf("code=%q err=%v, want %s", security.CodeOf(err), err, security.CodeConfigInvalid)
+		}
+	})
+
+	t.Run("out of range flag port fails closed", func(t *testing.T) {
+		t.Setenv("DSERVE_PORT", "")
+		_, err := LoadConfig(stateDir, 70000, true)
+		if security.CodeOf(err) != security.CodeConfigInvalid {
+			t.Fatalf("code=%q err=%v, want %s", security.CodeOf(err), err, security.CodeConfigInvalid)
+		}
+	})
+}
+
+func TestLoadConfigFailClosedValidationAndLineCol(t *testing.T) {
+	t.Setenv("DSERVE_PORT", "")
+
+	t.Run("malformed JSON includes path line and column", func(t *testing.T) {
+		stateDir := t.TempDir()
+		cfgPath := filepath.Join(stateDir, "config.json")
+		content := "{\n  \"host\": \"localhost\",\n  \"port\": bad\n}\n"
+		if err := os.WriteFile(cfgPath, []byte(content), 0600); err != nil {
+			t.Fatalf("write config.json: %v", err)
+		}
+		_, err := LoadConfig(stateDir, 0, false)
+		if security.CodeOf(err) != security.CodeConfigInvalid {
+			t.Fatalf("code=%q err=%v, want %s", security.CodeOf(err), err, security.CodeConfigInvalid)
+		}
+		if !strings.Contains(err.Error(), cfgPath+":3:11") {
+			t.Fatalf("expected error with %s:3:11, got: %v", cfgPath, err)
+		}
+	})
+
+	t.Run("type mismatch includes path line and column", func(t *testing.T) {
+		stateDir := t.TempDir()
+		cfgPath := filepath.Join(stateDir, "config.json")
+		content := "{\n  \"port\": \"9012\"\n}\n"
+		if err := os.WriteFile(cfgPath, []byte(content), 0600); err != nil {
+			t.Fatalf("write config.json: %v", err)
+		}
+		_, err := LoadConfig(stateDir, 0, false)
+		if security.CodeOf(err) != security.CodeConfigInvalid {
+			t.Fatalf("code=%q err=%v, want %s", security.CodeOf(err), err, security.CodeConfigInvalid)
+		}
+		if !strings.Contains(err.Error(), cfgPath+":2:") {
+			t.Fatalf("expected error with %s:2:, got: %v", cfgPath, err)
+		}
+	})
+
+	regularFile := filepath.Join(t.TempDir(), "not-a-dir.txt")
+	if err := os.WriteFile(regularFile, []byte("x"), 0600); err != nil {
+		t.Fatalf("write regular file: %v", err)
+	}
+
+	cases := []struct {
+		name        string
+		body        string
+		wantSubstr  string
+	}{
+		{"unknown key", `{"bogus": true}`, "unknown field"},
+		{"trailing JSON token", `{} {"extra": 1}`, "trailing"},
+		{"trailing garbage", `{}}`, "invalid JSON"},
+		{"null document", `null`, "JSON object"},
+		{"bad schema_version", `{"schema_version": 2}`, "schema_version"},
+		{"port zero", `{"port": 0}`, "invalid port"},
+		{"port too high", `{"port": 65536}`, "invalid port"},
+		{"invalid host wildcard", `{"host": "0.0.0.0"}`, "invalid host"},
+		{"invalid host remote", `{"host": "example.com"}`, "invalid host"},
+		{"max_mounts zero", `{"max_mounts": 0}`, "invalid max_mounts"},
+		{"max_mounts too high", `{"max_mounts": 1001}`, "invalid max_mounts"},
+		{"allowed_hosts wildcard", `{"allowed_hosts": ["*.example.com"]}`, "allowed_hosts"},
+		{"allowed_hosts whitespace", `{"allowed_hosts": [" example.com"]}`, "allowed_hosts"},
+		{"allowed_hosts scheme", `{"allowed_hosts": ["http://example.com"]}`, "allowed_hosts"},
+		{"allowed_hosts path", `{"allowed_hosts": ["example.com/foo"]}`, "allowed_hosts"},
+		{"allowed_hosts query", `{"allowed_hosts": ["example.com?a=1"]}`, "allowed_hosts"},
+		{"allowed_hosts fragment", `{"allowed_hosts": ["example.com#frag"]}`, "allowed_hosts"},
+		{"public_base_url bad scheme", `{"public_base_url": "ftp://localhost:9012"}`, "http or https"},
+		{"public_base_url userinfo", `{"public_base_url": "https://user:pass@localhost"}`, "userinfo"},
+		{"public_base_url query", `{"public_base_url": "https://localhost/?a=1"}`, "query"},
+		{"public_base_url fragment", `{"public_base_url": "https://localhost/#top"}`, "fragment"},
+		{"public_base_url not allowed", `{"public_base_url": "https://preview.example.com"}`, "allowed_hosts"},
+		{"public_base_url port mismatch", `{"allowed_hosts": ["preview.example.com:8443"], "public_base_url": "https://preview.example.com:9443"}`, "allowed_hosts"},
+		{"allow_roots relative", `{"allow_roots": ["relative/dir"]}`, "absolute"},
+		{"allow_roots file", `{"allow_roots": [` + strconvQuoteForTest(regularFile) + `]}`, "directory"},
+		{"tls cert without key", `{"tls": {"enabled": true, "cert": "/tmp/a.crt"}}`, "incomplete tls"},
+		{"tls key without cert", `{"tls": {"enabled": true, "key": "/tmp/a.key"}}`, "incomplete tls"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(stateDir, "config.json"), []byte(tc.body), 0600); err != nil {
+				t.Fatalf("write config.json: %v", err)
+			}
+			_, err := LoadConfig(stateDir, 0, false)
+			if security.CodeOf(err) != security.CodeConfigInvalid {
+				t.Fatalf("code=%q err=%v, want %s", security.CodeOf(err), err, security.CodeConfigInvalid)
+			}
+			if tc.wantSubstr != "" && !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("err=%q does not contain %q", err.Error(), tc.wantSubstr)
+			}
+		})
+	}
+
+	t.Run("public_base_url loopback allowed without allowed_hosts", func(t *testing.T) {
+		stateDir := t.TempDir()
+		body := `{"public_base_url": "http://localhost:9012/prefix", "tls": {"enabled": true}}`
+		if err := os.WriteFile(filepath.Join(stateDir, "config.json"), []byte(body), 0600); err != nil {
+			t.Fatalf("write config.json: %v", err)
+		}
+		cfg, err := LoadConfig(stateDir, 0, false)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if cfg.PublicBaseURL != "http://localhost:9012/prefix" || !cfg.TLS.Enabled {
+			t.Fatalf("unexpected cfg: %+v", cfg)
+		}
+	})
+}
+
+func TestDaemonStateAtomicRoundTripAndPIDGuardedRemove(t *testing.T) {
+	stateDir := t.TempDir()
+
+	if _, err := ReadDaemonState(stateDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadDaemonState missing err=%v, want os.ErrNotExist", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	want := DaemonState{
+		PID:          4242,
+		InstanceID:   "inst-1234",
+		Version:      "4.0.0",
+		ControlAddr:  "127.0.0.1:54321",
+		DataURL:      "http://localhost:9012",
+		PortFallback: true,
+		Token:        "secret-control-token",
+		StartedAt:    now,
+	}
+	if err := WriteDaemonState(stateDir, want); err != nil {
+		t.Fatalf("WriteDaemonState: %v", err)
+	}
+
+	assertNoTempFiles(t, stateDir)
+
+	got, err := ReadDaemonState(stateDir)
+	if err != nil {
+		t.Fatalf("ReadDaemonState: %v", err)
+	}
+	if *got != want {
+		t.Fatalf("DaemonState mismatch:\n got: %+v\nwant: %+v", *got, want)
+	}
+
+	// Non-matching PID must preserve daemon.json.
+	if err := RemoveDaemonStateIfOwned(stateDir, 9999); err != nil {
+		t.Fatalf("RemoveDaemonStateIfOwned other PID: %v", err)
+	}
+	if _, err := ReadDaemonState(stateDir); err != nil {
+		t.Fatalf("daemon.json was removed for non-owning PID: %v", err)
+	}
+
+	// Matching PID removes daemon.json.
+	if err := RemoveDaemonStateIfOwned(stateDir, 4242); err != nil {
+		t.Fatalf("RemoveDaemonStateIfOwned owning PID: %v", err)
+	}
+	if _, err := ReadDaemonState(stateDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("daemon.json still exists after owning PID removal: %v", err)
+	}
+
+	// Removing again when absent is idempotent.
+	if err := RemoveDaemonStateIfOwned(stateDir, 4242); err != nil {
+		t.Fatalf("RemoveDaemonStateIfOwned absent: %v", err)
+	}
+}
+
+func TestMountsFileRoundTripAndCorruptQuarantine(t *testing.T) {
+	stateDir := t.TempDir()
+
+	// Missing file generates fresh 32-byte salt without error.
+	salt, mounts, quarantined, err := LoadMountsFile(stateDir)
+	if err != nil {
+		t.Fatalf("LoadMountsFile missing: %v", err)
+	}
+	if len(salt) != 32 {
+		t.Fatalf("salt len=%d, want 32", len(salt))
+	}
+	if mounts != nil || quarantined != "" {
+		t.Fatalf("unexpected mounts=%v quarantined=%q", mounts, quarantined)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	wantMounts := []mount.PersistedMount{
+		{
+			ID:            "abcdefghijklmnopqrstuvwxyz",
+			Name:          "docs",
+			CanonicalPath: filepath.Join(stateDir, "docs"),
+			Scope:         security.ScopeDir,
+			Live:          true,
+			Zip:           false,
+			CreatedAt:     now.Add(-2 * time.Minute),
+			UpdatedAt:     now.Add(-time.Minute),
+			LastUsedAt:    now,
+		},
+	}
+	if err := SaveMountsFile(stateDir, salt, wantMounts); err != nil {
+		t.Fatalf("SaveMountsFile: %v", err)
+	}
+	assertNoTempFiles(t, stateDir)
+
+	gotSalt, gotMounts, quarantined, err := LoadMountsFile(stateDir)
+	if err != nil {
+		t.Fatalf("LoadMountsFile round-trip: %v", err)
+	}
+	if quarantined != "" {
+		t.Fatalf("unexpected quarantine=%q", quarantined)
+	}
+	if !bytes.Equal(gotSalt, salt) {
+		t.Fatalf("salt mismatch")
+	}
+	if len(gotMounts) != 1 || gotMounts[0] != wantMounts[0] {
+		t.Fatalf("mounts mismatch:\n got: %+v\nwant: %+v", gotMounts, wantMounts)
+	}
+
+	corruptCases := []struct {
+		name string
+		data string
+	}{
+		{"invalid json", `{corrupt`},
+		{"unsupported schema version", `{"schema_version": 99, "hmac_salt": "` + hex.EncodeToString(salt) + `", "mounts": []}`},
+		{"short salt", `{"schema_version": 1, "hmac_salt": "deadbeef", "mounts": []}`},
+		{"invalid hex salt", `{"schema_version": 1, "hmac_salt": "` + strings.Repeat("zz", 32) + `", "mounts": []}`},
+	}
+
+	var prevQuarantines []string
+	for _, tc := range corruptCases {
+		t.Run(tc.name, func(t *testing.T) {
+			mountsPath := filepath.Join(stateDir, "mounts.json")
+			if err := os.WriteFile(mountsPath, []byte(tc.data), 0600); err != nil {
+				t.Fatalf("write corrupt mounts.json: %v", err)
+			}
+
+			freshSalt, loadedMounts, qPath, err := LoadMountsFile(stateDir)
+			if err != nil {
+				t.Fatalf("LoadMountsFile corrupt: %v", err)
+			}
+			if len(freshSalt) != 32 {
+				t.Fatalf("fresh salt len=%d, want 32", len(freshSalt))
+			}
+			if loadedMounts != nil {
+				t.Fatalf("expected nil mounts after quarantine, got %+v", loadedMounts)
+			}
+			if qPath == "" || !strings.HasPrefix(filepath.Base(qPath), "mounts.json.corrupt.") {
+				t.Fatalf("unexpected quarantinedPath=%q", qPath)
+			}
+			qBytes, err := os.ReadFile(qPath)
+			if err != nil {
+				t.Fatalf("read quarantined file %s: %v", qPath, err)
+			}
+			if string(qBytes) != tc.data {
+				t.Fatalf("quarantined file contents mismatch")
+			}
+			if _, err := os.Stat(mountsPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("original corrupt mounts.json should have been moved, stat err=%v", err)
+			}
+			for _, prev := range prevQuarantines {
+				if prev == qPath {
+					t.Fatalf("quarantine collision overwrote prior file %s", prev)
+				}
+			}
+			prevQuarantines = append(prevQuarantines, qPath)
+		})
+	}
+}
+
+func TestAuditLoggerScrubbingCRLFAndRotation(t *testing.T) {
+	if MaxLogBytes != 5<<20 {
+		t.Fatalf("MaxLogBytes = %d, want %d", MaxLogBytes, 5<<20)
+	}
+
+	stateDir := t.TempDir()
+	logger, err := NewAuditLogger(stateDir)
+	if err != nil {
+		t.Fatalf("NewAuditLogger: %v", err)
+	}
+
+	dynamicToken := "tok_9f8e7d6c5b4a3210fedcba9876543210"
+	logger.RegisterSecret(dynamicToken)
+
+	logger.Log("INFO", "control_request",
+		"token", dynamicToken,
+		"auth_hdr", "Authorization: Bearer another-secret-token",
+		"bearer_raw", "Bearer third-secret-token",
+		"basic_raw", "Basic YWRtaW46cGFzc3cwcmQ=",
+		"cli", "dserve -basicauth admin:supersecret --basicauth=root:hunter2",
+		"forged", "line1\r\n2026-01-01T00:00:00.000Z [ERROR] injected_line",
+	)
+
+	if err := logger.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	logPath := filepath.Join(stateDir, "daemon.log")
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read daemon.log: %v", err)
+	}
+	text := string(raw)
+
+	forbidden := []string{
+		dynamicToken,
+		"another-secret-token",
+		"third-secret-token",
+		"YWRtaW46cGFzc3cwcmQ=",
+		"admin:supersecret",
+		"root:hunter2",
+	}
+	for _, secret := range forbidden {
+		if strings.Contains(text, secret) {
+			t.Fatalf("daemon.log leaked secret %q:\n%s", secret, text)
+		}
+	}
+	if !strings.Contains(text, "[REDACTED]") {
+		t.Fatalf("daemon.log missing [REDACTED] markers:\n%s", text)
+	}
+
+	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected exactly 1 log line (CRLF neutralized), got %d:\n%s", len(lines), text)
+	}
+	if strings.Contains(lines[0], "\r") {
+		t.Fatalf("log line contains raw CR: %q", lines[0])
+	}
+
+	// Rotation test with tight threshold and concurrent logging under -race.
+	rotDir := t.TempDir()
+	rotLogger, err := NewAuditLogger(rotDir)
+	if err != nil {
+		t.Fatalf("NewAuditLogger rotDir: %v", err)
+	}
+	rotLogger.maxBytes = 512
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				rotLogger.Log("INFO", "rotate_test", "worker", worker, "iter", i, "payload", strings.Repeat("x", 40))
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	if err := rotLogger.Close(); err != nil {
+		t.Fatalf("Close rotLogger: %v", err)
+	}
+
+	activeInfo, err := os.Stat(filepath.Join(rotDir, "daemon.log"))
+	if err != nil {
+		t.Fatalf("stat active daemon.log: %v", err)
+	}
+	backupInfo, err := os.Stat(filepath.Join(rotDir, "daemon.log.1"))
+	if err != nil {
+		t.Fatalf("stat rotated daemon.log.1: %v", err)
+	}
+	if activeInfo.Size() == 0 || backupInfo.Size() == 0 {
+		t.Fatalf("expected non-empty daemon.log (%d) and daemon.log.1 (%d)", activeInfo.Size(), backupInfo.Size())
+	}
+	if activeInfo.Size() > 512 {
+		t.Fatalf("active daemon.log size %d exceeded rotation threshold 512", activeInfo.Size())
+	}
+}
+
+func assertNoTempFiles(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir %s: %v", dir, err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".dserve-tmp-") {
+			t.Fatalf("leftover temp file found: %s", entry.Name())
+		}
+	}
+}
+
+func strconvQuoteForTest(s string) string {
+	return `"` + strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), `"`, `\"`) + `"`
+}
