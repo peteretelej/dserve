@@ -1224,3 +1224,33 @@ func TestStartAndReapReapsChildProcess(t *testing.T) {
 		t.Errorf("startAndReap(missing) = (%v, %v), want (nil, error)", badDone, badErr)
 	}
 }
+
+func TestDaemonRestartInvalidPortKeepsRunningDaemonAlive(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("DSERVE_HOME", stateDir)
+
+	port := reserveFreePort(t)
+	startIsolatedDaemon(t, stateDir, port)
+
+	beforeHealth, _, err := daemon.NewClient().Probe(context.Background(), stateDir)
+	if err != nil {
+		t.Fatalf("initial Probe failed: %v", err)
+	}
+
+	code, _, stderr := runCLI("daemon", "restart", "--port", "70000")
+	if code == 0 {
+		t.Fatalf("expected non-zero exit for invalid restart port 70000")
+	}
+	if !strings.Contains(stderr, security.CodeConfigInvalid) {
+		t.Errorf("stderr = %q, want %s", stderr, security.CodeConfigInvalid)
+	}
+
+	// Original healthy daemon must still be running with the same instance_id.
+	afterHealth, _, err := daemon.NewClient().Probe(context.Background(), stateDir)
+	if err != nil {
+		t.Fatalf("original daemon died after invalid restart request: %v", err)
+	}
+	if afterHealth.InstanceID != beforeHealth.InstanceID {
+		t.Fatalf("instance_id changed from %q to %q after invalid restart", beforeHealth.InstanceID, afterHealth.InstanceID)
+	}
+}

@@ -48,26 +48,23 @@ func RunServer(ctx context.Context, opts ServerOptions) error {
 		return err
 	}
 
+	lock, err := AcquireDaemonLock(stateDir)
+	if err != nil {
+		if errors.Is(err, ErrLockHeld) {
+			if opts.ExitOnLockHeld {
+				return nil
+			}
+			return ErrLockHeld
+		}
+		return err
+	}
+	defer func() { _ = lock.Close() }()
+
 	logger, err := NewAuditLogger(stateDir)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = logger.Close() }()
-
-	lock, err := AcquireDaemonLock(stateDir)
-	if err != nil {
-		if errors.Is(err, ErrLockHeld) {
-			if opts.ExitOnLockHeld {
-				logger.Log("INFO", "daemon_lock_held", "message", "daemon already running; exiting")
-				return nil
-			}
-			logger.Log("WARN", "daemon_lock_held", "message", "daemon already running")
-			return ErrLockHeld
-		}
-		logger.Log("ERROR", "daemon_lock_failed", "error", err.Error())
-		return err
-	}
-	defer func() { _ = lock.Close() }()
 
 	cfg, err := LoadConfig(stateDir, opts.FlagPort, opts.FlagPortSet)
 	if err != nil {
@@ -297,8 +294,8 @@ func RunServer(ctx context.Context, opts ServerOptions) error {
 	if err := RemoveDaemonStateIfOwned(stateDir, state.PID); err != nil {
 		logger.Log("WARN", "daemon_state_remove_failed", "error", err.Error())
 	}
-	_ = lock.Close()
 	_ = logger.Close()
+	_ = lock.Close()
 	return nil
 }
 

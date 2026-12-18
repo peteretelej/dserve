@@ -129,6 +129,17 @@ func (c *Client) List(ctx context.Context, st *DaemonState) (ListResponse, error
 	return resp, err
 }
 
+// IsProbeErrorIndeterminate reports whether a Probe error indicates the daemon
+// responded with an error (such as 503 busy or 401 unauthorized) rather than
+// being absent or unreachable.
+func IsProbeErrorIndeterminate(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ce *security.CodedError
+	return errors.As(err, &ce)
+}
+
 // ListReadOnly queries active mounts without ever spawning a daemon.
 // If daemon.json is absent or the daemon is unreachable, it returns an empty ListResponse with nil error.
 func (c *Client) ListReadOnly(ctx context.Context, stateDir string) (ListResponse, error) {
@@ -138,6 +149,9 @@ func (c *Client) ListReadOnly(ctx context.Context, stateDir string) (ListRespons
 	}
 	_, st, err := c.Probe(ctx, stateDir)
 	if err != nil {
+		if IsProbeErrorIndeterminate(err) {
+			return ListResponse{}, err
+		}
 		return empty, nil
 	}
 	resp, err := c.List(ctx, st)
@@ -201,6 +215,9 @@ func (c *Client) Shutdown(ctx context.Context, st *DaemonState, onlyIfIdle bool)
 // and idle version upgrades), pre-checks pinned-port availability, spawns a detached daemon if needed,
 // and polls readiness within AutoSpawnDeadline.
 func (c *Client) EnsureRunning(ctx context.Context, opts EnsureOptions) (*DaemonState, *HealthResponse, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, "", err
+	}
 	stateDir, err := resolveStateDir(opts.StateDir)
 	if err != nil {
 		return nil, nil, "", err
@@ -214,8 +231,8 @@ func (c *Client) EnsureRunning(ctx context.Context, opts EnsureOptions) (*Daemon
 
 	// Step 2: probe existing daemon.
 	if health, st, probeErr := c.Probe(ctx, stateDir); probeErr == nil {
-		if opts.FlagPortSet {
-			if err := verifyRunningPort(health.DataURL, opts.FlagPort); err != nil {
+		if cfg.PortPinned {
+			if err := verifyRunningPort(health.DataURL, cfg.Port); err != nil {
 				return nil, nil, "", err
 			}
 		}
@@ -236,8 +253,8 @@ func (c *Client) EnsureRunning(ctx context.Context, opts EnsureOptions) (*Daemon
 						return nil, nil, "", waitErr
 					}
 					if replacedSt != nil && replacedHealth != nil {
-						if opts.FlagPortSet {
-							if err := verifyRunningPort(replacedHealth.DataURL, opts.FlagPort); err != nil {
+						if cfg.PortPinned {
+							if err := verifyRunningPort(replacedHealth.DataURL, cfg.Port); err != nil {
 								return nil, nil, "", err
 							}
 						}
@@ -247,9 +264,13 @@ func (c *Client) EnsureRunning(ctx context.Context, opts EnsureOptions) (*Daemon
 				}
 				// If shutErr was a transient transport error (daemon already exited), wait briefly or fall through.
 				if shutErr != nil {
-					if replacedSt, replacedHealth, waitErr := c.waitForShutdownExit(ctx, stateDir, st.InstanceID); waitErr == nil && replacedSt != nil && replacedHealth != nil {
-						if opts.FlagPortSet {
-							if err := verifyRunningPort(replacedHealth.DataURL, opts.FlagPort); err != nil {
+					replacedSt, replacedHealth, waitErr := c.waitForShutdownExit(ctx, stateDir, st.InstanceID)
+					if waitErr != nil && ctx.Err() != nil {
+						return nil, nil, "", waitErr
+					}
+					if waitErr == nil && replacedSt != nil && replacedHealth != nil {
+						if cfg.PortPinned {
+							if err := verifyRunningPort(replacedHealth.DataURL, cfg.Port); err != nil {
 								return nil, nil, "", err
 							}
 						}
@@ -264,11 +285,18 @@ func (c *Client) EnsureRunning(ctx context.Context, opts EnsureOptions) (*Daemon
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, nil, "", err
+	}
+
 	// Step 3: fail-fast pinned-port bindability check before detached spawn.
 	if cfg.PortPinned {
 		var bindErr error
 		const maxPrecheckRetries = 5
 		for attempt := 0; ; attempt++ {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, "", err
+			}
 			ln4, ln6, _, _, err := mount.BindDualStack(cfg.Port, true)
 			if ln4 != nil {
 				_ = ln4.Close()
@@ -284,8 +312,8 @@ func (c *Client) EnsureRunning(ctx context.Context, opts EnsureOptions) (*Daemon
 
 			// Re-probe in case a racing daemon just bound the port and wrote daemon.json.
 			if health, st, probeErr := c.Probe(ctx, stateDir); probeErr == nil {
-				if opts.FlagPortSet {
-					if err := verifyRunningPort(health.DataURL, opts.FlagPort); err != nil {
+				if cfg.PortPinned {
+					if err := verifyRunningPort(health.DataURL, cfg.Port); err != nil {
 						return nil, nil, "", err
 					}
 				}
@@ -306,13 +334,17 @@ func (c *Client) EnsureRunning(ctx context.Context, opts EnsureOptions) (*Daemon
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, nil, "", err
+	}
+
 	// Step 4: spawn detached daemon.
 	if err := SpawnDetached(stateDir, opts.FlagPort, opts.FlagPortSet); err != nil {
 		return nil, nil, "", err
 	}
 
 	// Step 5: poll readiness under bounded AutoSpawnDeadline.
-	return c.pollUntilReady(ctx, stateDir, opts)
+	return c.pollUntilReady(ctx, stateDir, opts, cfg.Port, cfg.PortPinned)
 }
 
 func (c *Client) waitForShutdownExit(ctx context.Context, stateDir, oldInstanceID string) (*DaemonState, *HealthResponse, error) {
@@ -369,7 +401,7 @@ func (c *Client) waitForShutdownExit(ctx context.Context, stateDir, oldInstanceI
 	}
 }
 
-func (c *Client) pollUntilReady(ctx context.Context, stateDir string, opts EnsureOptions) (*DaemonState, *HealthResponse, string, error) {
+func (c *Client) pollUntilReady(ctx context.Context, stateDir string, opts EnsureOptions, pinnedPort int, portPinned bool) (*DaemonState, *HealthResponse, string, error) {
 	deadline := time.Now().Add(AutoSpawnDeadline)
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 		deadline = ctxDeadline
@@ -400,8 +432,8 @@ func (c *Client) pollUntilReady(ctx context.Context, stateDir string, opts Ensur
 		cancel()
 
 		if probeErr == nil {
-			if opts.FlagPortSet {
-				if err := verifyRunningPort(health.DataURL, opts.FlagPort); err != nil {
+			if portPinned {
+				if err := verifyRunningPort(health.DataURL, pinnedPort); err != nil {
 					return nil, nil, "", err
 				}
 			}

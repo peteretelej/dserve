@@ -225,9 +225,21 @@ func (a *controlAPI) handleServeMount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	willPersist := !((req.Isolated != nil && *req.Isolated) || (req.SPA != nil && *req.SPA)) &&
+		a.cfg.stateDir != "" && len(a.cfg.hmacSalt) == hmacSaltBytes
+
+	var backup mount.SharedBackup
+	if willPersist {
+		a.cfg.persistMu.Lock()
+		backup = a.cfg.registry.BackupShared()
+	}
+
 	a.lifecycleMu.RLock()
 	if a.shuttingDown {
 		a.lifecycleMu.RUnlock()
+		if willPersist {
+			a.cfg.persistMu.Unlock()
+		}
 		w.Header().Set("Connection", "close")
 		writeControlError(w, http.StatusServiceUnavailable, security.CodeDaemonUnavailable, "daemon is shutting down", "retry the request once the daemon restarts")
 		return
@@ -236,20 +248,26 @@ func (a *controlAPI) handleServeMount(w http.ResponseWriter, r *http.Request) {
 	a.lifecycleMu.RUnlock()
 
 	if err != nil {
+		if willPersist {
+			a.cfg.persistMu.Unlock()
+		}
 		writeMappedControlError(w, err)
 		return
 	}
 
-	if !res.Isolated && a.cfg.stateDir != "" && len(a.cfg.hmacSalt) == hmacSaltBytes {
-		a.cfg.persistMu.Lock()
+	if willPersist && !res.Isolated {
 		snapshot := a.cfg.registry.ExportShared()
 		saveErr := SaveMountsFile(a.cfg.stateDir, a.cfg.hmacSalt, snapshot)
-		a.cfg.persistMu.Unlock()
 		if saveErr != nil {
+			a.cfg.registry.RestoreSharedBackup(backup)
+			a.cfg.persistMu.Unlock()
 			a.log("ERROR", "persist_mounts_failed", "mount_id", res.MountID, "error", saveErr.Error())
 			writeControlError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to persist mounts state", "check state directory permissions and disk space")
 			return
 		}
+	}
+	if willPersist {
+		a.cfg.persistMu.Unlock()
 	}
 
 	canonicalPath := req.Path
@@ -273,8 +291,18 @@ func (a *controlAPI) handleStopMounts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	canPersist := a.cfg.stateDir != "" && len(a.cfg.hmacSalt) == hmacSaltBytes
+	var backup mount.SharedBackup
+	if canPersist {
+		a.cfg.persistMu.Lock()
+		backup = a.cfg.registry.BackupShared()
+	}
+
 	removed, err := a.cfg.registry.Remove(req.Target, req.All)
 	if err != nil {
+		if canPersist {
+			a.cfg.persistMu.Unlock()
+		}
 		if security.CodeOf(err) == security.CodeNotFound {
 			writeControlJSON(w, http.StatusOK, StopResponse{
 				Stopped: false,
@@ -293,16 +321,19 @@ func (a *controlAPI) handleStopMounts(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	if sharedRemoved && a.cfg.stateDir != "" && len(a.cfg.hmacSalt) == hmacSaltBytes {
-		a.cfg.persistMu.Lock()
+	if sharedRemoved && canPersist {
 		snapshot := a.cfg.registry.ExportShared()
 		saveErr := SaveMountsFile(a.cfg.stateDir, a.cfg.hmacSalt, snapshot)
-		a.cfg.persistMu.Unlock()
 		if saveErr != nil {
+			a.cfg.registry.RestoreSharedBackup(backup)
+			a.cfg.persistMu.Unlock()
 			a.log("ERROR", "persist_mounts_failed", "action", "stop", "error", saveErr.Error())
 			writeControlError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to persist mounts state", "check state directory permissions and disk space")
 			return
 		}
+	}
+	if canPersist {
+		a.cfg.persistMu.Unlock()
 	}
 
 	if removed == nil {

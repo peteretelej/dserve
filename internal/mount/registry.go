@@ -317,7 +317,7 @@ func (r *Registry) Serve(req ServeRequest) (ServeResult, error) {
 	}
 
 	if existing, exists := r.mounts[id]; exists {
-		res, watchChanged := r.reuseMountLocked(existing, req, cleanEntry, query, fragment, entryStr, hint, suggestedEntry)
+		res, watchChanged := r.reuseMountLocked(existing, target, req, cleanEntry, query, fragment, entryStr, hint, suggestedEntry)
 		r.mu.Unlock()
 		if watchChanged {
 			r.syncWatch(id)
@@ -393,7 +393,7 @@ func (r *Registry) Serve(req ServeRequest) (ServeResult, error) {
 		return ServeResult{}, err
 	}
 	if existing, exists := r.mounts[id]; exists {
-		res, watchChanged := r.reuseMountLocked(existing, req, cleanEntry, query, fragment, entryStr, hint, suggestedEntry)
+		res, watchChanged := r.reuseMountLocked(existing, target, req, cleanEntry, query, fragment, entryStr, hint, suggestedEntry)
 		r.mu.Unlock()
 		_ = ln.Close()
 		if watchChanged {
@@ -464,7 +464,7 @@ func (r *Registry) checkNameConflictLocked(name, targetID string) error {
 	return nil
 }
 
-func (r *Registry) reuseMountLocked(existing *mountEntry, req ServeRequest, cleanEntry, query, fragment, entryStr, hint, suggestedEntry string) (ServeResult, bool) {
+func (r *Registry) reuseMountLocked(existing *mountEntry, target security.MountTarget, req ServeRequest, cleanEntry, query, fragment, entryStr, hint, suggestedEntry string) (ServeResult, bool) {
 	now := time.Now().UTC()
 	existing.lastUsedAt = now
 	existing.updatedAt = now
@@ -472,20 +472,79 @@ func (r *Registry) reuseMountLocked(existing *mountEntry, req ServeRequest, clea
 		existing.name = req.Name
 	}
 
+	targetChanged := existing.target.Scope != target.Scope ||
+		existing.target.CanonicalDir != target.CanonicalDir ||
+		existing.target.FileBase != target.FileBase ||
+		existing.target.HomeDir != target.HomeDir ||
+		existing.target.StateDir != target.StateDir
+	if targetChanged {
+		existing.target = target
+		existing.policyFS = security.NewPolicyFS(target, false)
+		if target.Scope == security.ScopeFile {
+			existing.zip = false
+			existing.spa = false
+		}
+	}
+
 	prevLive := existing.live
 	if req.Live != nil {
 		existing.live = *req.Live
 	}
-	if req.Zip != nil {
+	if req.Zip != nil && existing.target.Scope != security.ScopeFile {
 		existing.zip = *req.Zip
 	}
-	if req.SPA != nil && existing.isolated {
+	if req.SPA != nil && existing.isolated && existing.target.Scope != security.ScopeFile {
 		existing.spa = *req.SPA
 	}
-	watchChanged := existing.live != prevLive
+	watchChanged := targetChanged || existing.live != prevLive
 
 	res := r.buildServeResult(existing, cleanEntry, query, fragment, entryStr, true, hint, suggestedEntry)
 	return res, watchChanged
+}
+
+// SharedBackup captures a point-in-time clone of shared (non-isolated) mounts so
+// control-plane mutations can roll back cleanly if persistence fails.
+type SharedBackup struct {
+	entries map[string]mountEntry
+}
+
+// BackupShared returns a snapshot of all active shared mounts.
+func (r *Registry) BackupShared() SharedBackup {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	out := make(map[string]mountEntry, len(r.mounts))
+	for id, m := range r.mounts {
+		if m.isolated {
+			continue
+		}
+		out[id] = *m
+	}
+	return SharedBackup{entries: out}
+}
+
+// RestoreSharedBackup replaces active shared mounts with a previously captured backup
+// and reconciles WatchHub registrations for all affected mount IDs.
+func (r *Registry) RestoreSharedBackup(backup SharedBackup) {
+	r.mu.Lock()
+	affected := make(map[string]struct{}, len(r.mounts)+len(backup.entries))
+	for id, m := range r.mounts {
+		if m.isolated {
+			continue
+		}
+		affected[id] = struct{}{}
+		delete(r.mounts, id)
+	}
+	for id, snap := range backup.entries {
+		cp := snap
+		r.mounts[id] = &cp
+		affected[id] = struct{}{}
+	}
+	r.mu.Unlock()
+
+	for id := range affected {
+		r.syncWatch(id)
+	}
 }
 
 func (r *Registry) buildServeResult(m *mountEntry, cleanEntry, query, fragment, entryStr string, reused bool, hint, suggestedEntry string) ServeResult {
@@ -702,7 +761,7 @@ func normalizeTargetPath(raw string) (string, bool) {
 func sameMountPath(a, b string) bool {
 	a = filepath.Clean(a)
 	b = filepath.Clean(b)
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 		return strings.EqualFold(a, b)
 	}
 	return a == b

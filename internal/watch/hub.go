@@ -849,11 +849,17 @@ func addNewSubdirs(w *fsnotify.Watcher, watchedDirs map[string]struct{}, rootDir
 }
 
 func isSkippedDirName(name string) bool {
-	return name == ".git" || name == "node_modules" || name == "vendor" || strings.HasPrefix(name, ".")
+	if strings.HasPrefix(name, ".") {
+		return true
+	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.EqualFold(name, "node_modules") || strings.EqualFold(name, "vendor")
+	}
+	return name == "node_modules" || name == "vendor"
 }
 
 func matchesFileBase(eventBase, targetBase string) bool {
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 		return strings.EqualFold(eventBase, targetBase)
 	}
 	return eventBase == targetBase

@@ -823,3 +823,63 @@ func TestRegistryConcurrencyRaceSafety(t *testing.T) {
 		t.Fatalf("expected exactly 2 mounts (1 shared + 1 isolated) after concurrent serves, got %d", len(list))
 	}
 }
+
+func TestRegistryReuseUpdatesScopeOnFileDirSwap(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	swapPath := filepath.Join(root, "target")
+	if err := os.WriteFile(swapPath, []byte("file-body"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := NewRegistry(RegistryConfig{
+		PolicyOpts: testPolicyOpts(t, root),
+		URLCfg:     URLConfig{Port: 9012},
+	})
+	defer reg.Close(context.Background())
+
+	for _, iso := range []bool{false, true} {
+		// 1. Mount as single regular file.
+		res1, err := reg.Serve(ServeRequest{Path: swapPath, Isolated: boolPtr(iso)})
+		if err != nil {
+			t.Fatalf("Serve(file, iso=%v): %v", iso, err)
+		}
+		if res1.Scope != security.ScopeFile {
+			t.Fatalf("initial scope = %q, want file", res1.Scope)
+		}
+
+		// 2. Replace regular file with directory containing index.html and re-serve.
+		if err := os.Remove(swapPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(swapPath, 0755); err != nil {
+			t.Fatal(err)
+		}
+		writeFixtureFile(t, swapPath, "index.html", "<h1>Dir</h1>")
+
+		res2, err := reg.Serve(ServeRequest{Path: swapPath, Entry: "index.html", Isolated: boolPtr(iso)})
+		if err != nil {
+			t.Fatalf("Serve(dir after file, iso=%v): %v", iso, err)
+		}
+		if !res2.Reused || res2.Scope != security.ScopeDir || !strings.HasSuffix(res2.URL, "/index.html") {
+			t.Fatalf("dir reuse result (iso=%v) = %+v, want reused ScopeDir URL ending in /index.html", iso, res2)
+		}
+
+		// 3. Replace directory back with a regular file and re-serve.
+		if err := os.RemoveAll(swapPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(swapPath, []byte("file-body-2"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		res3, err := reg.Serve(ServeRequest{Path: swapPath, Isolated: boolPtr(iso)})
+		if err != nil {
+			t.Fatalf("Serve(file after dir, iso=%v): %v", iso, err)
+		}
+		if !res3.Reused || res3.Scope != security.ScopeFile || !strings.HasSuffix(res3.URL, "/target") {
+			t.Fatalf("file reuse result (iso=%v) = %+v, want reused ScopeFile URL ending in /target", iso, res3)
+		}
+	}
+}

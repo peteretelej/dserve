@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -121,10 +122,14 @@ func (s *Server) handleServe(ctx context.Context, _ *mcp.CallToolRequest, input 
 		return nil, ServeOutput{}, err
 	}
 	if !filepath.IsAbs(input.Path) {
+		hint := `pass an absolute path such as /path/to/dir`
+		if runtime.GOOS == "windows" {
+			hint = `pass an absolute path such as D:\path\to\dir`
+		}
 		return nil, ServeOutput{}, security.NewError(
 			security.CodeInvalidPath,
 			fmt.Sprintf("MCP serve requires an absolute filesystem path, got %q", input.Path),
-			`pass an absolute path such as D:\path\to\dir or /path/to/dir`,
+			hint,
 		)
 	}
 
@@ -252,6 +257,9 @@ func (s *Server) handleStopServe(ctx context.Context, _ *mcp.CallToolRequest, in
 
 	_, st, probeErr := s.client.Probe(ctx, s.opts.StateDir)
 	if probeErr != nil {
+		if daemon.IsProbeErrorIndeterminate(probeErr) {
+			return nil, daemon.StopResponse{}, probeErr
+		}
 		return nil, daemon.StopResponse{
 			Stopped: false,
 			Removed: []mount.MountRecord{},
@@ -283,6 +291,9 @@ func (s *Server) handleReload(ctx context.Context, _ *mcp.CallToolRequest, input
 
 	_, st, probeErr := s.client.Probe(ctx, s.opts.StateDir)
 	if probeErr != nil {
+		if daemon.IsProbeErrorIndeterminate(probeErr) {
+			return nil, daemon.ReloadResponse{}, probeErr
+		}
 		return nil, daemon.ReloadResponse{
 			ClientsNotified: 0,
 			Matched:         0,

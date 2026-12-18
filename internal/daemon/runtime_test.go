@@ -978,3 +978,45 @@ func TestSessionRuntimeIsolationAndParity(t *testing.T) {
 		t.Fatalf("expected isolated SessionRuntime listener to refuse connections after Close")
 	}
 }
+
+func TestEnsureRunningEnforcesEnvAndConfigPortPinOnReuse(t *testing.T) {
+	stateDir := t.TempDir()
+	startInProcessDaemon(t, ServerOptions{StateDir: stateDir, Version: "4.0.0"})
+
+	client := NewClient()
+	ctx := context.Background()
+
+	// 1. DSERVE_PORT mismatch against running daemon must return PORT_IN_USE instead of silently reusing.
+	t.Setenv("DSERVE_PORT", "19455")
+	_, _, _, err := client.EnsureRunning(ctx, EnsureOptions{StateDir: stateDir, Version: "4.0.0"})
+	if err == nil || security.CodeOf(err) != security.CodePortInUse {
+		t.Fatalf("EnsureRunning with mismatched DSERVE_PORT = %v, want PORT_IN_USE", err)
+	}
+
+	// 2. config.json port mismatch against running daemon must also return PORT_IN_USE.
+	t.Setenv("DSERVE_PORT", "")
+	if err := os.WriteFile(filepath.Join(stateDir, "config.json"), []byte(`{"port": 19456}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err = client.EnsureRunning(ctx, EnsureOptions{StateDir: stateDir, Version: "4.0.0"})
+	if err == nil || security.CodeOf(err) != security.CodePortInUse {
+		t.Fatalf("EnsureRunning with mismatched config.json port = %v, want PORT_IN_USE", err)
+	}
+}
+
+func TestEnsureRunningCanceledContextDoesNotSpawn(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	client := NewClient()
+	_, _, _, err := client.EnsureRunning(canceledCtx, EnsureOptions{StateDir: stateDir, Version: "4.0.0"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("EnsureRunning(canceled) = %v, want context.Canceled", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(stateDir, "daemon.json")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("canceled EnsureRunning spawned daemon (daemon.json stat err=%v)", statErr)
+	}
+}

@@ -667,3 +667,71 @@ func TestClientProbeRejectsImpostorResponses(t *testing.T) {
 		t.Fatalf("unexpected Probe result: health=%+v state=%+v", health, st)
 	}
 }
+
+func TestControlPlaneRollsBackRegistryOnSaveMountsFailure(t *testing.T) {
+	fix := startTestControlServer(t)
+	client := NewClient()
+
+	workDir1 := filepath.Join(t.TempDir(), "site1")
+	workDir2 := filepath.Join(t.TempDir(), "site2")
+	if err := os.MkdirAll(workDir1, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(workDir2, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir1, "index.html"), []byte("1"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir2, "index.html"), []byte("2"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	res1, err := client.Serve(ctx, fix.state, mount.ServeRequest{Path: workDir1})
+	if err != nil {
+		t.Fatalf("initial Serve(site1): %v", err)
+	}
+
+	// Sabotage mounts.json by replacing it with a non-empty directory so atomic rename fails.
+	mountsPath := filepath.Join(fix.stateDir, "mounts.json")
+	if err := os.Remove(mountsPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(mountsPath, "blocker"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Serve failure must roll back site2 from live registry.
+	if _, err := client.Serve(ctx, fix.state, mount.ServeRequest{Path: workDir2}); err == nil {
+		t.Fatalf("expected Serve(site2) to fail when mounts.json cannot be saved")
+	}
+	listAfterServeFail, err := client.List(ctx, fix.state)
+	if err != nil {
+		t.Fatalf("List after failed serve: %v", err)
+	}
+	if len(listAfterServeFail.Mounts) != 1 || listAfterServeFail.Mounts[0].ID != res1.MountID {
+		t.Fatalf("registry did not roll back failed serve: mounts=%+v", listAfterServeFail.Mounts)
+	}
+
+	// Stop failure must roll back site1 removal in live registry.
+	if _, err := client.Stop(ctx, fix.state, res1.MountID, false); err == nil {
+		t.Fatalf("expected Stop(site1) to fail when mounts.json cannot be saved")
+	}
+	listAfterStopFail, err := client.List(ctx, fix.state)
+	if err != nil {
+		t.Fatalf("List after failed stop: %v", err)
+	}
+	if len(listAfterStopFail.Mounts) != 1 || listAfterStopFail.Mounts[0].ID != res1.MountID {
+		t.Fatalf("registry did not roll back failed stop: mounts=%+v", listAfterStopFail.Mounts)
+	}
+
+	// Restore mounts.json writability and verify retry succeeds cleanly.
+	if err := os.RemoveAll(mountsPath); err != nil {
+		t.Fatal(err)
+	}
+	stopResp, err := client.Stop(ctx, fix.state, res1.MountID, false)
+	if err != nil || !stopResp.Stopped {
+		t.Fatalf("Stop retry after restoring mounts.json: resp=%+v err=%v", stopResp, err)
+	}
+}

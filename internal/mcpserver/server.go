@@ -40,9 +40,10 @@ type Server struct {
 
 	ensureRunning func(ctx context.Context, opts daemon.EnsureOptions) (*daemon.DaemonState, *daemon.HealthResponse, string, error)
 
-	mu      sync.Mutex
-	closed  bool
-	session *daemon.SessionRuntime
+	resolveMu sync.Mutex
+	mu        sync.Mutex
+	closed    bool
+	session   *daemon.SessionRuntime
 }
 
 // New constructs the MCP server and registers all tools and resources purely in memory.
@@ -98,6 +99,16 @@ func (s *Server) resolveRuntime(ctx context.Context) (*daemon.SessionRuntime, *d
 		return sr, nil, "", nil
 	}
 
+	s.resolveMu.Lock()
+	defer s.resolveMu.Unlock()
+
+	if sr := s.activeSession(); sr != nil {
+		return sr, nil, "", nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, "", err
+	}
+
 	st, _, versionWarn, err := s.ensureRunning(ctx, daemon.EnsureOptions{
 		StateDir: s.opts.StateDir,
 		Version:  s.opts.Version,
@@ -106,6 +117,9 @@ func (s *Server) resolveRuntime(ctx context.Context) (*daemon.SessionRuntime, *d
 		return nil, st, versionWarn, nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, nil, "", err
+	}
 	if !errors.Is(err, daemon.ErrBreakawayDenied) && !errors.Is(err, daemon.ErrSpawnFailed) {
 		return nil, nil, "", err
 	}

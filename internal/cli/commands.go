@@ -329,6 +329,9 @@ Flags:
 	client := daemon.NewClient()
 	_, st, probeErr := client.Probe(ctx, "")
 	if probeErr != nil {
+		if daemon.IsProbeErrorIndeterminate(probeErr) {
+			return writeError(stderr, mapDaemonError(probeErr))
+		}
 		empty := daemon.StopResponse{
 			Stopped: false,
 			Removed: []mount.MountRecord{},
@@ -420,6 +423,9 @@ Flags:
 	client := daemon.NewClient()
 	_, st, probeErr := client.Probe(ctx, "")
 	if probeErr != nil {
+		if daemon.IsProbeErrorIndeterminate(probeErr) {
+			return writeError(stderr, mapDaemonError(probeErr))
+		}
 		empty := daemon.ReloadResponse{ClientsNotified: 0, Matched: 0}
 		return writeReloadResponse(stdout, stderr, mode, empty)
 	}

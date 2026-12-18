@@ -20,6 +20,8 @@ func SpawnDetached(stateDir string, flagPort int, flagPortSet bool) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("%w: %v", ErrSpawnFailed, err)
 	}
-	_ = cmd.Process.Release()
+	go func() {
+		_ = cmd.Wait()
+	}()
 	return nil
 }

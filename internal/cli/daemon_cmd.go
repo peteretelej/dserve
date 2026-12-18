@@ -277,6 +277,9 @@ Flags:
 	client := daemon.NewClient()
 	health, _, err := client.Probe(context.Background(), "")
 	if err != nil {
+		if daemon.IsProbeErrorIndeterminate(err) {
+			return writeError(stderr, mapDaemonError(err))
+		}
 		return writeDaemonStatus(stdout, stderr, mode, daemonStatusOutput{Running: false})
 	}
 	return writeDaemonStatus(stdout, stderr, mode, statusFromHealth(health))
@@ -319,6 +322,9 @@ Flags:
 	stateDir, err := security.StateDir()
 	if err != nil {
 		return writeError(stderr, err)
+	}
+	if _, err := daemon.LoadConfig(stateDir, port, portSet); err != nil {
+		return writeError(stderr, mapDaemonError(err))
 	}
 
 	ctx := context.Background()
