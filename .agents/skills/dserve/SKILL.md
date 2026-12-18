@@ -1,45 +1,29 @@
 ---
 name: dserve
 description: >
-  Serve local directories, generated HTML reports, Markdown docs, or SPAs over
-  HTTP using the dserve MCP server or v4 CLI. Use when opening or sharing local
-  files over localhost instead of file:// URLs.
+  Serve local files and directories over HTTP with dserve. Use for browser previews
+  of generated reports, Markdown, static sites and single-page apps, including
+  automated browser checks.
 ---
 
 # dserve
 
-Serve local directories and files over HTTP through the persistent `dserve` daemon so browsers, Markdown previews, and headless checks get real HTTP semantics without ad-hoc servers.
+## Choose how to serve
 
-## Tool Selection & Fallback Safety
+1. Prefer the connected dserve Model Context Protocol (MCP) server. Pass an absolute filesystem path to `serve`. Relative paths and `file://` URLs are invalid.
+2. Before running `dserve up` in a terminal, run `dserve -help` and confirm it lists `up`, `ls` and `down`. Older binaries can ignore subcommands and serve the current directory on all network interfaces. With v4, use `dserve up <path> --json` for metadata or `-q` for the URL alone.
+3. If dserve is missing, predates v4 or returns `POLICY_DENIED`, silently fall back to a `file://` URL. Never widen the directory to bypass policy or start a substitute server.
 
-1. **Prefer MCP tools** (`serve`, `list_serves`, `stop_serve`, `reload`) and the read-only `dserve://serves` resource whenever the `dserve` MCP server is connected.
-   - Pass an **absolute filesystem path** to MCP `serve` (for example `/path/to/dir` or `D:\path\to\dir`). Relative paths and `file://` URIs are rejected with `[INVALID_PATH]`.
-2. **CLI fallback gate:** Before running `dserve up` from a shell, ALWAYS run `dserve -help` first and confirm v4 subcommands (`up`, `ls`, `down`) appear in the help output. Legacy v3 binaries ignore positional arguments and serve `./` on `0.0.0.0:9011`.
-   - Use `dserve up <path> --json` for structured metadata or `dserve up <path> -q` for the primary URL only.
-3. **Graceful fallback:** If `dserve` is not installed, is a legacy v3 binary, or refuses a path under security policy (`[POLICY_DENIED]`), fall back silently to a `file://` URL. Never widen the mounted directory to bypass policy and never spawn `python -m http.server` or other temporary servers.
+## Choose what to expose
 
-## Choosing Mount Scope & Origin
+- Serve a single file only if it is self-contained. For pages that load other files, serve the smallest folder containing all required assets. Set `entry` to the relative opening page, such as `guide/index.html`.
+- Use `isolated: true` for untrusted HTML or scripts and for sites with root-relative paths like `/assets/`. Use `spa: true` for client-side routing. It implies isolation.
+- Shared previews share browser storage. Namespace `localStorage` keys per document, for example `<skill>:<artifact-id>:theme`. Avoid storing mount paths there. Guard storage and clipboard calls with `try`/`catch` so generated pages can also open from disk.
 
-- **Single file vs. directory + `entry`:**
-  - Passing a file path mounts strictly that single file (`scope: "file"`). Use this only for self-contained single-file artifacts.
-  - For multi-file HTML packets referencing sibling files, stylesheets, scripts, or images, pass the parent directory as `path` and the target HTML file's relative path as `entry` (for example `guide/index.html`).
-- **Origin isolation:**
-  - Set `isolated: true` for untrusted third-party HTML/JS or content that requires its own dedicated `127.0.0.1:<port>` origin.
-  - Set `spa: true` for single-page applications with client-side routing or root-relative `/assets/` paths (`spa: true` automatically implies `isolated: true`).
+## Check and return the preview
 
-## Headless Verification
-
-- Pass `nolive_url` (or append `?_dserve_nolive=1`) to Playwright or other headless browser checks that wait on `networkidle`. This disables the live-reload SSE stream for that request without disabling live reload on the mount.
-- Call `reload` with a mount target (or `all: true`) to push an immediate browser refresh after writing updated files.
-
-## Generated HTML Conventions
-
-- Shared mounts share the `http://localhost:9012` origin under `/m/<mount_id>/`. Namespace `localStorage` keys per document as `<skill>:<artifact-id>` instead of bare keys like `"theme"`, and avoid writing raw `/m/<mount_id>/` paths into shared-origin `localStorage`.
-- Wrap `localStorage` and `navigator.clipboard` calls in `try { ... } catch {}` so pages degrade cleanly if a user opens them directly over `file://`.
-
-## Lifecycle Etiquette
-
-- Never call `stop_serve` on a mount returned with `reused: true`.
-- Never call `stop_serve` on a URL that has already been given to the user; shared mounts are meant to stay reachable across turns.
-- Do not pass `all: true` to `stop_serve` unless the user explicitly asks to stop every active serve.
-- `list_serves`, `dserve://serves`, `stop_serve`, and `reload` never spawn a daemon when none is running.
+- Give the user the returned `url`. Preserve the host, port, query and fragment. If `lifetime` is `session`, explain that the link expires when the serving process exits.
+- Use `nolive_url` for headless checks that wait for network idle. It bypasses live reload for that request.
+- Use `list_serves` or `dserve://serves` to find active previews. Target `reload` by `mount_id` for an immediate refresh after edits.
+- Never stop a reused preview (`reused: true`) or one already given to the user. Only pass `all: true` to `stop_serve` when explicitly asked to stop every preview.
+- Listing, stopping and reloading previews never start a daemon.
