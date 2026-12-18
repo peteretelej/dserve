@@ -14,8 +14,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/peteretelej/dserve/v3/internal/security"
-	"github.com/peteretelej/dserve/v3/internal/watch"
+	"github.com/peteretelej/dserve/v4/internal/security"
+	"github.com/peteretelej/dserve/v4/internal/watch"
 )
 
 var fakeFSHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "fs") })

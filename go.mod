@@ -1,4 +1,4 @@
-module github.com/peteretelej/dserve/v3
+module github.com/peteretelej/dserve/v4
 
 go 1.25.0
 

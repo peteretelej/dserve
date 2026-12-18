@@ -13,8 +13,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/peteretelej/dserve/v3/internal/daemon"
-	"github.com/peteretelej/dserve/v3/internal/security"
+	"github.com/peteretelej/dserve/v4/internal/daemon"
+	"github.com/peteretelej/dserve/v4/internal/security"
 )
 
 const daemonStopWaitDeadline = 5 * time.Second

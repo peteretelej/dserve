@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/peteretelej/dserve/v3/internal/security"
+	"github.com/peteretelej/dserve/v4/internal/security"
 )
 
 // MaxLogBytes is the rotation threshold (5 MiB) for daemon.log.

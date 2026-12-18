@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/peteretelej/dserve/v3/internal/security"
-	"github.com/peteretelej/dserve/v3/web"
+	"github.com/peteretelej/dserve/v4/internal/security"
+	"github.com/peteretelej/dserve/v4/web"
 )
 
 func mustLegacyPolicyFS(t *testing.T, dir string, allowDotfiles bool) security.PolicyFS {

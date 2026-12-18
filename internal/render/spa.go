@@ -7,7 +7,7 @@ import (
 	"path"
 	"strings"
 
-	"github.com/peteretelej/dserve/v3/internal/security"
+	"github.com/peteretelej/dserve/v4/internal/security"
 )
 
 // extraStaticAssetExts supplements builtinMIMETypes with common archive/binary/font

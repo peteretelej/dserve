@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/peteretelej/dserve/v3/internal/security"
+	"github.com/peteretelej/dserve/v4/internal/security"
 )
 
 // URLConfig controls scheme, host, port, and optional reverse-proxy base URL formatting.

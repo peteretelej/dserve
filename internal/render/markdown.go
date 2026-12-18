@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/peteretelej/dserve/v3/internal/watch"
-	"github.com/peteretelej/dserve/v3/web"
+	"github.com/peteretelej/dserve/v4/internal/watch"
+	"github.com/peteretelej/dserve/v4/web"
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"

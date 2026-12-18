@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/peteretelej/dserve/v3/internal/security"
+	"github.com/peteretelej/dserve/v4/internal/security"
 )
 
 const maxUploadMemory int64 = 16 << 20 // 16MB in-memory cap before spilling to temp files

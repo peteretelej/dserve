@@ -18,7 +18,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/peteretelej/dserve/v3/internal/security"
+	"github.com/peteretelej/dserve/v4/internal/security"
 )
 
 func CertPathsIn(dir string) (string, string) {

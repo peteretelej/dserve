@@ -12,8 +12,8 @@ import (
 	"syscall"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/peteretelej/dserve/v3/internal/mcpserver"
-	"github.com/peteretelej/dserve/v3/internal/security"
+	"github.com/peteretelej/dserve/v4/internal/mcpserver"
+	"github.com/peteretelej/dserve/v4/internal/security"
 )
 
 // Run dispatches v4 subcommands or legacy v3 foreground mode and returns the process exit code.

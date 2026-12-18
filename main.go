@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"github.com/peteretelej/dserve/v3/internal/cli"
+	"github.com/peteretelej/dserve/v4/internal/cli"
 )
 
 var version = "dev"

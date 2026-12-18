@@ -23,8 +23,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/peteretelej/dserve/v3/internal/security"
-	"github.com/peteretelej/dserve/v3/internal/watch"
+	"github.com/peteretelej/dserve/v4/internal/security"
+	"github.com/peteretelej/dserve/v4/internal/watch"
 )
 
 const isolatedShutdownTimeout = 3 * time.Second

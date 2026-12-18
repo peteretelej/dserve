@@ -3,7 +3,7 @@ package mount
 import (
 	"time"
 
-	"github.com/peteretelej/dserve/v3/internal/security"
+	"github.com/peteretelej/dserve/v4/internal/security"
 )
 
 const (

@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"syscall"
 
-	"github.com/peteretelej/dserve/v3/internal/security"
+	"github.com/peteretelej/dserve/v4/internal/security"
 )
 
 // AcquireDaemonLock acquires an exclusive non-blocking OS lock on <stateDir>/daemon.lock.

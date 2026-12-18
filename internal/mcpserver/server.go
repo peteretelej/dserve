@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/peteretelej/dserve/v3/internal/daemon"
-	"github.com/peteretelej/dserve/v3/internal/security"
+	"github.com/peteretelej/dserve/v4/internal/daemon"
+	"github.com/peteretelej/dserve/v4/internal/security"
 )
 
 const (

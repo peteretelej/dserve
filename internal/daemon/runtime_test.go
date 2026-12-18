@@ -20,8 +20,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/peteretelej/dserve/v3/internal/mount"
-	"github.com/peteretelej/dserve/v3/internal/security"
+	"github.com/peteretelej/dserve/v4/internal/mount"
+	"github.com/peteretelej/dserve/v4/internal/security"
 )
 
 func TestMain(m *testing.M) {

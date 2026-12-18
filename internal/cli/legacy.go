@@ -10,10 +10,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/peteretelej/dserve/v3/internal/render"
-	"github.com/peteretelej/dserve/v3/internal/security"
-	"github.com/peteretelej/dserve/v3/internal/tlsutil"
-	"github.com/peteretelej/dserve/v3/internal/watch"
+	"github.com/peteretelej/dserve/v4/internal/render"
+	"github.com/peteretelej/dserve/v4/internal/security"
+	"github.com/peteretelej/dserve/v4/internal/tlsutil"
+	"github.com/peteretelej/dserve/v4/internal/watch"
 )
 
 // Config holds runtime configuration for the legacy v3 foreground HTTP server.

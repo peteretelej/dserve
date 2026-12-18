@@ -8,7 +8,7 @@ import (
 	"runtime"
 	"unicode"
 
-	"github.com/peteretelej/dserve/v3/internal/security"
+	"github.com/peteretelej/dserve/v4/internal/security"
 )
 
 // OpenBrowser opens an http:// or https:// URL in the OS default browser using fixed-binary

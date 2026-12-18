@@ -12,7 +12,7 @@ Download the latest release for Windows, macOS, Linux, or FreeBSD from [Releases
 
 Or with Go:
 ```bash
-go install github.com/peteretelej/dserve/v3@latest
+go install github.com/peteretelej/dserve/v4@latest
 ```
 
 Install the bundled agent skill (optional):
