@@ -540,3 +540,120 @@ func TestControlPlaneConcurrentSharedMountPersistence(t *testing.T) {
 		t.Fatalf("persisted mounts = %d, want %d (stale snapshot race detected)", len(mf.Mounts), workers)
 	}
 }
+
+func TestClientProbeRejectsImpostorResponses(t *testing.T) {
+	const (
+		wantInstanceID = "0123456789abcdef0123456789abcdef"
+		wantToken      = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+	)
+
+	var body atomic.Value
+	body.Store("")
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, body.Load().(string))
+	}))
+	srv.Listener = ln
+	srv.Start()
+	defer srv.Close()
+
+	addr := ln.Addr().String()
+	client := NewClient()
+	ctx := context.Background()
+
+	writeState := func(st DaemonState) string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := WriteDaemonState(dir, st); err != nil {
+			t.Fatalf("WriteDaemonState: %v", err)
+		}
+		return dir
+	}
+
+	validState := DaemonState{
+		PID:         os.Getpid(),
+		InstanceID:  wantInstanceID,
+		Version:     "4.0.0-test",
+		ControlAddr: addr,
+		DataURL:     "http://127.0.0.1:19012",
+		Token:       wantToken,
+	}
+
+	cases := []struct {
+		name  string
+		state DaemonState
+		resp  string
+	}{
+		{
+			name:  "empty body 200 OK",
+			state: validState,
+			resp:  "",
+		},
+		{
+			name:  "whitespace-only body 200 OK",
+			state: validState,
+			resp:  "   \n\t ",
+		},
+		{
+			name:  "empty JSON object 200 OK",
+			state: validState,
+			resp:  "{}",
+		},
+		{
+			name:  "wrong instance_id",
+			state: validState,
+			resp:  fmt.Sprintf(`{"instance_id":"wrong-instance","control_addr":%q}`, addr),
+		},
+		{
+			name:  "wrong control_addr",
+			state: validState,
+			resp:  fmt.Sprintf(`{"instance_id":%q,"control_addr":"127.0.0.1:1"}`, wantInstanceID),
+		},
+		{
+			name: "missing state instance_id",
+			state: DaemonState{
+				PID:         os.Getpid(),
+				InstanceID:  "",
+				Version:     "4.0.0-test",
+				ControlAddr: addr,
+				DataURL:     "http://127.0.0.1:19012",
+				Token:       wantToken,
+			},
+			resp: fmt.Sprintf(`{"instance_id":"","control_addr":%q}`, addr),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body.Store(tc.resp)
+			stateDir := writeState(tc.state)
+			health, _, err := client.Probe(ctx, stateDir)
+			if err == nil {
+				t.Fatalf("Probe accepted impostor response %q: got health=%+v", tc.resp, health)
+			}
+		})
+	}
+
+	// Verify doJSON fails closed directly on empty 200 OK when decoding a response.
+	body.Store("")
+	if _, err := client.Health(ctx, &validState); err == nil {
+		t.Fatalf("Health accepted empty 200 OK body, expected error")
+	}
+
+	// Verify matching instance_id and control_addr succeeds.
+	body.Store(fmt.Sprintf(`{"instance_id":%q,"control_addr":%q,"version":"4.0.0-test"}`, wantInstanceID, addr))
+	stateDir := writeState(validState)
+	health, st, err := client.Probe(ctx, stateDir)
+	if err != nil {
+		t.Fatalf("Probe rejected matching health response: %v", err)
+	}
+	if health.InstanceID != wantInstanceID || health.ControlAddr != addr || st.InstanceID != wantInstanceID {
+		t.Fatalf("unexpected Probe result: health=%+v state=%+v", health, st)
+	}
+}

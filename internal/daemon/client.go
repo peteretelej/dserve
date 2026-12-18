@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -91,13 +92,16 @@ func (c *Client) Probe(ctx context.Context, stateDir string) (*HealthResponse, *
 	}
 
 	st, err := ReadDaemonState(resolvedDir)
-	if err != nil || st == nil || !isValidControlAddr(st.ControlAddr) || st.Token == "" {
+	if err != nil || st == nil || !isValidControlAddr(st.ControlAddr) || st.Token == "" || st.InstanceID == "" {
 		return nil, nil, os.ErrNotExist
 	}
 
 	health, err := c.Health(ctx, st)
 	if err != nil {
 		return nil, st, err
+	}
+	if subtle.ConstantTimeCompare([]byte(health.InstanceID), []byte(st.InstanceID)) != 1 || health.ControlAddr != st.ControlAddr {
+		return nil, st, fmt.Errorf("control health identity mismatch")
 	}
 	return &health, st, nil
 }
@@ -464,7 +468,10 @@ func (c *Client) doJSON(ctx context.Context, st *DaemonState, method, path strin
 		return resp.StatusCode, fmt.Errorf("control API %s %s failed with HTTP %d", method, path, resp.StatusCode)
 	}
 
-	if respOut != nil && len(bytes.TrimSpace(raw)) > 0 {
+	if respOut != nil {
+		if len(bytes.TrimSpace(raw)) == 0 {
+			return resp.StatusCode, fmt.Errorf("empty control response %s %s", method, path)
+		}
 		if err := json.Unmarshal(raw, respOut); err != nil {
 			return resp.StatusCode, fmt.Errorf("decode control response %s %s: %w", method, path, err)
 		}
