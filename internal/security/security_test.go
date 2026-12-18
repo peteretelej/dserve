@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -1297,4 +1298,219 @@ func TestHTTPGates(t *testing.T) {
 			t.Errorf("valid auth: got %d, want 200", recOK.Code)
 		}
 	})
+}
+
+func TestOpenNoFollowInRootBlocksSymlinkSwap(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	sibling := filepath.Join(dir, "sibling.txt")
+	if err := os.WriteFile(sibling, []byte("sibling-secret"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	subReal := filepath.Join(dir, "real")
+	if err := os.MkdirAll(subReal, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subReal, "secret.txt"), []byte("dir-secret"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate post-Lstat symlink swap of leaf (ScopeFile single-file mount scenario).
+	linkLeaf := filepath.Join(dir, "report.html")
+	if !createTestSymlink(t, "sibling.txt", linkLeaf) {
+		return
+	}
+	// Simulate post-Lstat symlink swap of intermediate directory.
+	linkDir := filepath.Join(dir, "sub")
+	if !createTestSymlink(t, "real", linkDir) {
+		return
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("os.OpenRoot: %v", err)
+	}
+	defer root.Close()
+
+	if f, _, err := openNoFollowInRoot(dir, root, "report.html", true); !errors.Is(err, ErrPolicyPathDenied) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Errorf("openNoFollowInRoot(leaf symlink, requireRegular=true) = %v, want ErrPolicyPathDenied", err)
+	}
+	if f, _, err := openNoFollowInRoot(dir, root, "report.html", false); !errors.Is(err, ErrPolicyPathDenied) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Errorf("openNoFollowInRoot(leaf symlink, requireRegular=false) = %v, want ErrPolicyPathDenied", err)
+	}
+	if f, _, err := openNoFollowInRoot(dir, root, "sub/secret.txt", false); !errors.Is(err, ErrPolicyPathDenied) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Errorf("openNoFollowInRoot(dir symlink) = %v, want ErrPolicyPathDenied", err)
+	}
+	if f, _, err := openNoFollowInRoot(dir, root, "real", true); !errors.Is(err, ErrPolicyPathDenied) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Errorf("openNoFollowInRoot(directory, requireRegular=true) = %v, want ErrPolicyPathDenied", err)
+	}
+	if f, _, err := openNoFollowInRoot(dir, root, "missing.txt", true); !errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrPolicyPathDenied) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Errorf("openNoFollowInRoot(missing) = %v, want plain fs.ErrNotExist", err)
+	}
+}
+
+func TestScopeFileConcurrentSymlinkSwapNeverServesSibling(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	report := filepath.Join(dir, "report.html")
+	sibling := filepath.Join(dir, "sibling.txt")
+	if err := os.WriteFile(report, []byte("legit-report"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sibling, []byte("sibling-secret"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Probe whether symlinks work in this environment before starting race loop.
+	probeLink := filepath.Join(dir, "probe.link")
+	if !createTestSymlink(t, "sibling.txt", probeLink) {
+		return
+	}
+	_ = os.Remove(probeLink)
+
+	target, err := ResolveAndValidateMount(report, PolicyOptions{})
+	if err != nil {
+		t.Fatalf("ResolveAndValidateMount: %v", err)
+	}
+	sf := NewPolicyFS(target, false)
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		tmp := filepath.Join(dir, ".report.tmp")
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = os.Remove(report)
+			_ = os.Symlink("sibling.txt", report)
+			_ = os.Remove(report)
+			// Restore atomically via pre-populated temp + rename so readers never observe a 0-byte truncated file.
+			if os.WriteFile(tmp, []byte("legit-report"), 0644) == nil {
+				_ = os.Rename(tmp, report)
+			}
+		}
+	}()
+
+	for i := 0; i < 200; i++ {
+		f, _, cleanup, err := sf.Open("report.html")
+		if err != nil {
+			continue
+		}
+		body, readErr := io.ReadAll(f)
+		cleanup()
+		if readErr != nil {
+			continue
+		}
+		if string(body) != "legit-report" {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("TOCTOU bypass: ScopeFile served %q instead of legit-report", string(body))
+		}
+	}
+	close(stop)
+	wg.Wait()
+}
+
+func TestPolicyFSOpenAndStatPreserveSymlinkAliasName(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "payload"), []byte("export const x = 1;\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("# Alias Heading\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if !createTestSymlink(t, "payload", filepath.Join(dir, "app.mjs")) {
+		return
+	}
+	if !createTestSymlink(t, filepath.Join("..", "notes.txt"), filepath.Join(dir, "sub", "README.md")) {
+		return
+	}
+
+	pfs, err := NewLegacyPolicyFS(dir, false)
+	if err != nil {
+		t.Fatalf("NewLegacyPolicyFS: %v", err)
+	}
+
+	f, info, cleanup, err := pfs.Open("app.mjs")
+	if err != nil {
+		t.Fatalf("Open(app.mjs): %v", err)
+	}
+	body, _ := io.ReadAll(f)
+	cleanup()
+	if info.Name() != "app.mjs" {
+		t.Errorf("Open(app.mjs) info.Name() = %q, want app.mjs", info.Name())
+	}
+	if string(body) != "export const x = 1;\n" {
+		t.Errorf("Open(app.mjs) body = %q", string(body))
+	}
+
+	st, err := pfs.Stat("app.mjs")
+	if err != nil {
+		t.Fatalf("Stat(app.mjs): %v", err)
+	}
+	if st.Name() != "app.mjs" {
+		t.Errorf("Stat(app.mjs) Name() = %q, want app.mjs", st.Name())
+	}
+
+	f2, info2, cleanup2, err := pfs.Open("sub/README.md")
+	if err != nil {
+		t.Fatalf("Open(sub/README.md): %v", err)
+	}
+	cleanup2()
+	if info2.Name() != "README.md" {
+		t.Errorf("Open(sub/README.md) info.Name() = %q, want README.md", info2.Name())
+	}
+	_ = f2
+
+	st2, err := pfs.Stat("sub/README.md")
+	if err != nil {
+		t.Fatalf("Stat(sub/README.md): %v", err)
+	}
+	if st2.Name() != "README.md" {
+		t.Errorf("Stat(sub/README.md) Name() = %q, want README.md", st2.Name())
+	}
+
+	// Root "." must open and stat consistently as a directory.
+	_, rootInfo, rootCleanup, err := pfs.Open(".")
+	if err != nil {
+		t.Fatalf("Open(.): %v", err)
+	}
+	rootCleanup()
+	if !rootInfo.IsDir() {
+		t.Errorf("Open(.) IsDir() = false, want true")
+	}
+	rootStat, err := pfs.Stat(".")
+	if err != nil {
+		t.Fatalf("Stat(.): %v", err)
+	}
+	if !rootStat.IsDir() || rootStat.Name() != rootInfo.Name() {
+		t.Errorf("Stat(.) = (dir=%v, name=%q), want (true, %q)", rootStat.IsDir(), rootStat.Name(), rootInfo.Name())
+	}
 }

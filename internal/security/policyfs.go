@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -200,31 +201,12 @@ func (p PolicyFS) Open(rel string) (*os.File, fs.FileInfo, func(), error) {
 		return nil, nil, nil, err
 	}
 
-	info, err := root.Lstat(resolvedRel)
+	f, fInfo, err := openNoFollowInRoot(p.CanonicalDir, root, resolvedRel, p.Scope == ScopeFile)
 	if err != nil {
 		_ = root.Close()
 		return nil, nil, nil, err
 	}
-	if info.Mode()&fs.ModeSymlink != 0 || (!info.Mode().IsRegular() && !info.Mode().IsDir()) {
-		_ = root.Close()
-		return nil, nil, nil, ErrPolicyPathDenied
-	}
-
-	f, err := root.Open(resolvedRel)
-	if err != nil {
-		_ = root.Close()
-		return nil, nil, nil, err
-	}
-
-	fInfo, err := f.Stat()
-	if err != nil || (!fInfo.Mode().IsRegular() && !fInfo.Mode().IsDir()) {
-		_ = f.Close()
-		_ = root.Close()
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return nil, nil, nil, ErrPolicyPathDenied
-	}
+	fInfo = preserveRequestedName(fInfo, norm)
 
 	cleanup := func() {
 		_ = f.Close()
@@ -260,7 +242,7 @@ func (p PolicyFS) Stat(rel string) (fs.FileInfo, error) {
 	if info.Mode()&fs.ModeSymlink != 0 || (!info.Mode().IsRegular() && !info.Mode().IsDir()) {
 		return nil, ErrPolicyPathDenied
 	}
-	return info, nil
+	return preserveRequestedName(info, norm), nil
 }
 
 func (p PolicyFS) ReadDir(rel string) ([]fs.FileInfo, error) {
@@ -294,7 +276,7 @@ func (p PolicyFS) ReadDir(rel string) ([]fs.FileInfo, error) {
 		return nil, fmt.Errorf("path %q is not a directory", norm)
 	}
 
-	entries, err := readRootDirEntries(root, resolvedRel)
+	entries, err := p.readRootDirEntries(root, resolvedRel)
 	if err != nil {
 		return nil, err
 	}
@@ -362,7 +344,7 @@ func (p PolicyFS) Walk(rel string, fn func(relPath string, info fs.FileInfo, ope
 }
 
 func (p PolicyFS) walkDir(root *os.Root, curRootRel, curSubRel string, fn func(relPath string, info fs.FileInfo, open func() (*os.File, error)) error) error {
-	entries, err := readRootDirEntries(root, curRootRel)
+	entries, err := p.readRootDirEntries(root, curRootRel)
 	if err != nil {
 		return err
 	}
@@ -406,7 +388,8 @@ func (p PolicyFS) walkDir(root *os.Root, curRootRel, curSubRel string, fn func(r
 			}
 			target := resolvedTarget
 			if err := fn(entrySubRel, info, func() (*os.File, error) {
-				return root.Open(target)
+				f, _, err := openNoFollowInRoot(p.CanonicalDir, root, target, true)
+				return f, err
 			}); err != nil {
 				return err
 			}
@@ -423,7 +406,8 @@ func (p PolicyFS) walkDir(root *os.Root, curRootRel, curSubRel string, fn func(r
 		if linfo.Mode().IsRegular() {
 			target := entryRootRel
 			if err := fn(entrySubRel, linfo, func() (*os.File, error) {
-				return root.Open(target)
+				f, _, err := openNoFollowInRoot(p.CanonicalDir, root, target, true)
+				return f, err
 			}); err != nil {
 				return err
 			}
@@ -432,13 +416,75 @@ func (p PolicyFS) walkDir(root *os.Root, curRootRel, curSubRel string, fn func(r
 	return nil
 }
 
-func readRootDirEntries(root *os.Root, dirRel string) ([]fs.DirEntry, error) {
-	f, err := root.Open(dirRel)
+func (p PolicyFS) readRootDirEntries(root *os.Root, dirRel string) ([]fs.DirEntry, error) {
+	f, info, err := openNoFollowInRoot(p.CanonicalDir, root, dirRel, false)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	if !info.IsDir() {
+		return nil, ErrPolicyPathDenied
+	}
 	return f.ReadDir(-1)
+}
+
+func openNoFollowInRoot(canonicalDir string, root *os.Root, resolvedRel string, requireRegular bool) (*os.File, fs.FileInfo, error) {
+	if resolvedRel == "." {
+		if requireRegular {
+			return nil, nil, ErrPolicyPathDenied
+		}
+		f, err := root.Open(".")
+		if err != nil {
+			return nil, nil, err
+		}
+		fInfo, err := f.Stat()
+		if err != nil || !fInfo.IsDir() {
+			_ = f.Close()
+			if err != nil {
+				return nil, nil, err
+			}
+			return nil, nil, ErrPolicyPathDenied
+		}
+		return f, fInfo, nil
+	}
+
+	parts := strings.Split(resolvedRel, "/")
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, `/\:`) {
+			return nil, nil, ErrPolicyPathDenied
+		}
+	}
+
+	f, fInfo, err := openNoFollowSegments(canonicalDir, root, resolvedRel, parts, requireRegular)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !validOpenedFileMode(fInfo.Mode(), requireRegular) {
+		_ = f.Close()
+		return nil, nil, ErrPolicyPathDenied
+	}
+	return f, fInfo, nil
+}
+
+func validOpenedFileMode(mode fs.FileMode, requireRegular bool) bool {
+	if mode&fs.ModeSymlink != 0 {
+		return false
+	}
+	if requireRegular {
+		return mode.IsRegular()
+	}
+	return mode.IsRegular() || mode.IsDir()
+}
+
+func preserveRequestedName(info fs.FileInfo, norm string) fs.FileInfo {
+	if norm == "." {
+		return info
+	}
+	reqName := path.Base(norm)
+	if reqName != "" && reqName != "." && info.Name() != reqName {
+		return namedFileInfo{FileInfo: info, name: reqName}
+	}
+	return info
 }
 
 type namedFileInfo struct {

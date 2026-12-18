@@ -19,19 +19,35 @@ func OpenBrowser(rawURL string) error {
 		return err
 	}
 
+	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
-		return exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", clean).Start()
+		cmd = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", clean)
 	case "darwin":
-		return exec.Command("open", clean).Start()
+		cmd = exec.Command("open", clean)
 	case "linux", "freebsd":
 		if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
 			return fmt.Errorf("no display environment (DISPLAY and WAYLAND_DISPLAY are unset); open %s manually", clean)
 		}
-		return exec.Command("xdg-open", clean).Start()
+		cmd = exec.Command("xdg-open", clean)
 	default:
 		return fmt.Errorf("browser launch is not supported on %s; open %s manually", runtime.GOOS, clean)
 	}
+
+	_, err = startAndReap(cmd)
+	return err
+}
+
+func startAndReap(cmd *exec.Cmd) (<-chan struct{}, error) {
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = cmd.Wait()
+	}()
+	return done, nil
 }
 
 func validateBrowserURL(rawURL string) (string, error) {

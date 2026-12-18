@@ -1188,3 +1188,39 @@ func TestMCPSubcommandDispatch(t *testing.T) {
 		}
 	})
 }
+
+func TestStartAndReapHelperProcess(t *testing.T) {
+	if os.Getenv("DSERVE_TEST_REAP_HELPER") != "1" {
+		return
+	}
+	os.Exit(0)
+}
+
+func TestStartAndReapReapsChildProcess(t *testing.T) {
+	t.Parallel()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestStartAndReapHelperProcess$")
+	cmd.Env = append(os.Environ(), "DSERVE_TEST_REAP_HELPER=1")
+
+	done, err := startAndReap(cmd)
+	if err != nil {
+		t.Fatalf("startAndReap failed: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for startAndReap to reap child process")
+	}
+	if cmd.ProcessState == nil || !cmd.ProcessState.Exited() || !cmd.ProcessState.Success() {
+		t.Fatalf("child ProcessState = %v, want exited with status 0", cmd.ProcessState)
+	}
+
+	missingCmd := exec.Command(filepath.Join(t.TempDir(), "does-not-exist-launcher"))
+	if badDone, badErr := startAndReap(missingCmd); badErr == nil || badDone != nil {
+		t.Errorf("startAndReap(missing) = (%v, %v), want (nil, error)", badDone, badErr)
+	}
+}

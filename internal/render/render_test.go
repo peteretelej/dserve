@@ -808,3 +808,66 @@ func TestBoolStr(t *testing.T) {
 		t.Error("boolStr(false) should return 'false'")
 	}
 }
+
+func TestStaticHandlerSymlinkAliasMIMEAndMarkdown(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "payload"), []byte("export const answer = 42;\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("# Alias Doc\n\nHello **markdown**.\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("payload", filepath.Join(dir, "app.mjs")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unavailable on this Windows environment: %v", err)
+		}
+		t.Fatalf("os.Symlink app.mjs: %v", err)
+	}
+	if err := os.Symlink("notes.txt", filepath.Join(dir, "README.md")); err != nil {
+		t.Fatalf("os.Symlink README.md: %v", err)
+	}
+
+	h := StaticHandler(mustLegacyPolicyFS(t, dir, false), StaticOptions{RenderMarkdown: true})
+
+	// Extensionless target reached via .mjs alias must preserve JS MIME type.
+	reqJS := httptest.NewRequest(http.MethodGet, "/app.mjs", nil)
+	recJS := httptest.NewRecorder()
+	h.ServeHTTP(recJS, reqJS)
+	if recJS.Code != http.StatusOK {
+		t.Fatalf("GET /app.mjs: got %d, want 200", recJS.Code)
+	}
+	if ct := recJS.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/javascript") {
+		t.Errorf("GET /app.mjs Content-Type = %q, want text/javascript prefix", ct)
+	}
+
+	// Non-markdown target reached via README.md alias must render Markdown with README.md header.
+	reqMD := httptest.NewRequest(http.MethodGet, "/README.md", nil)
+	recMD := httptest.NewRecorder()
+	h.ServeHTTP(recMD, reqMD)
+	if recMD.Code != http.StatusOK {
+		t.Fatalf("GET /README.md: got %d, want 200", recMD.Code)
+	}
+	if ct := recMD.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Errorf("GET /README.md Content-Type = %q, want text/html prefix", ct)
+	}
+	bodyMD := recMD.Body.String()
+	if !strings.Contains(bodyMD, "<span class=\"dserve-md-name\">README.md</span>") {
+		t.Errorf("GET /README.md missing README.md header name in body: %s", bodyMD)
+	}
+	if !strings.Contains(bodyMD, "<strong>markdown</strong>") {
+		t.Errorf("GET /README.md did not render markdown body: %s", bodyMD)
+	}
+
+	// ?raw=1 on README.md alias must serve text/markdown.
+	reqRaw := httptest.NewRequest(http.MethodGet, "/README.md?raw=1", nil)
+	recRaw := httptest.NewRecorder()
+	h.ServeHTTP(recRaw, reqRaw)
+	if recRaw.Code != http.StatusOK {
+		t.Fatalf("GET /README.md?raw=1: got %d, want 200", recRaw.Code)
+	}
+	if ct := recRaw.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/markdown") {
+		t.Errorf("GET /README.md?raw=1 Content-Type = %q, want text/markdown prefix", ct)
+	}
+}
