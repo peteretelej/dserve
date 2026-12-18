@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +13,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -173,6 +176,132 @@ func TestDataPlaneServerTLS(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || string(body) != "tls-ok" {
 		t.Fatalf("unexpected HTTPS response: %d %q", resp.StatusCode, string(body))
 	}
+}
+
+type trackingListener struct {
+	net.Listener
+	accepts atomic.Int32
+	closes  atomic.Int32
+}
+
+func (l *trackingListener) Accept() (net.Conn, error) {
+	l.accepts.Add(1)
+	return l.Listener.Accept()
+}
+
+func (l *trackingListener) Close() error {
+	l.closes.Add(1)
+	return l.Listener.Close()
+}
+
+func TestDataPlaneServerShutdownBeforeAndConcurrentWithStart(t *testing.T) {
+	t.Run("pre-start shutdown closes once and blocks later start", func(t *testing.T) {
+		ln4, ln6, boundPort, fallback, err := BindDualStack(0, true)
+		if err != nil {
+			t.Fatalf("BindDualStack: %v", err)
+		}
+		tln4 := &trackingListener{Listener: ln4}
+		var tln6 *trackingListener
+		var ln6Arg net.Listener
+		if ln6 != nil {
+			tln6 = &trackingListener{Listener: ln6}
+			ln6Arg = tln6
+		}
+
+		srv := NewDataPlaneServer(tln4, ln6Arg, boundPort, fallback, http.NewServeMux(), nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		if err := srv.Shutdown(ctx); err != nil {
+			t.Fatalf("first pre-start Shutdown: %v", err)
+		}
+		if err := srv.Shutdown(ctx); err != nil {
+			t.Fatalf("second pre-start Shutdown: %v", err)
+		}
+		if got := tln4.closes.Load(); got != 1 {
+			t.Fatalf("ipv4 listener closes = %d, want 1", got)
+		}
+		if tln6 != nil && tln6.closes.Load() != 1 {
+			t.Fatalf("ipv6 listener closes = %d, want 1", tln6.closes.Load())
+		}
+
+		srv.Start()
+		srv.mu.Lock()
+		started := srv.started
+		srv.mu.Unlock()
+		if started {
+			t.Fatalf("expected Start after Shutdown to remain unstarted")
+		}
+		if got := tln4.accepts.Load(); got != 0 {
+			t.Fatalf("ipv4 listener accepts after closed Start = %d, want 0", got)
+		}
+		if tln6 != nil && tln6.accepts.Load() != 0 {
+			t.Fatalf("ipv6 listener accepts after closed Start = %d, want 0", tln6.accepts.Load())
+		}
+	})
+
+	t.Run("pre-start shutdown ignores already closed listener", func(t *testing.T) {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+
+		srv := NewDataPlaneServer(ln, nil, port, false, http.NewServeMux(), nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			t.Fatalf("Shutdown on already-closed listener: %v", err)
+		}
+	})
+
+	t.Run("concurrent start and shutdown", func(t *testing.T) {
+		for i := 0; i < 50; i++ {
+			ln4, ln6, boundPort, fallback, err := BindDualStack(0, true)
+			if err != nil {
+				t.Fatalf("iter %d BindDualStack: %v", i, err)
+			}
+			srv := NewDataPlaneServer(ln4, ln6, boundPort, fallback, http.NewServeMux(), nil)
+
+			ready := make(chan struct{})
+			var wg sync.WaitGroup
+			errCh := make(chan error, 2)
+
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				<-ready
+				srv.Start()
+			}()
+			for range 2 {
+				go func() {
+					defer wg.Done()
+					<-ready
+					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					defer cancel()
+					errCh <- srv.Shutdown(ctx)
+				}()
+			}
+
+			close(ready)
+			wg.Wait()
+			close(errCh)
+
+			for sErr := range errCh {
+				if sErr != nil {
+					t.Fatalf("iter %d concurrent Shutdown: %v", i, sErr)
+				}
+			}
+
+			if !errors.Is(ln4.Close(), net.ErrClosed) {
+				t.Fatalf("iter %d expected ipv4 listener to be closed after Shutdown", i)
+			}
+			if ln6 != nil && !errors.Is(ln6.Close(), net.ErrClosed) {
+				t.Fatalf("iter %d expected ipv6 listener to be closed after Shutdown", i)
+			}
+		}
+	})
 }
 
 func TestSharedAndIsolatedUniformSecurityAndRouting(t *testing.T) {

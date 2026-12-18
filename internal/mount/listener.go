@@ -41,6 +41,7 @@ type DataPlaneServer struct {
 
 	mu      sync.Mutex
 	started bool
+	closed  bool
 }
 
 func newHTTPServer(handler http.Handler) *http.Server {
@@ -77,12 +78,11 @@ func NewDataPlaneServer(ipv4Ln, ipv6Ln net.Listener, boundPort int, portFallback
 // Start launches tracked serve goroutines for each bound loopback listener.
 func (s *DataPlaneServer) Start() {
 	s.mu.Lock()
-	if s.started {
-		s.mu.Unlock()
+	defer s.mu.Unlock()
+	if s.started || s.closed {
 		return
 	}
 	s.started = true
-	s.mu.Unlock()
 
 	for _, ln := range []net.Listener{s.ipv4Ln, s.ipv6Ln} {
 		if ln == nil {
@@ -102,19 +102,23 @@ func (s *DataPlaneServer) Start() {
 func (s *DataPlaneServer) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	wasStarted := s.started
-	s.mu.Unlock()
-
+	wasClosed := s.closed
+	s.closed = true
 	if !wasStarted {
 		var firstErr error
-		for _, ln := range []net.Listener{s.ipv4Ln, s.ipv6Ln} {
-			if ln != nil {
-				if err := ln.Close(); err != nil && firstErr == nil {
-					firstErr = err
+		if !wasClosed {
+			for _, ln := range []net.Listener{s.ipv4Ln, s.ipv6Ln} {
+				if ln != nil {
+					if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) && firstErr == nil {
+						firstErr = err
+					}
 				}
 			}
 		}
+		s.mu.Unlock()
 		return firstErr
 	}
+	s.mu.Unlock()
 
 	err := s.srv.Shutdown(ctx)
 	if err != nil {
