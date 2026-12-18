@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -517,6 +518,201 @@ func TestAuditLoggerScrubbingCRLFAndRotation(t *testing.T) {
 	if activeInfo.Size() > 512 {
 		t.Fatalf("active daemon.log size %d exceeded rotation threshold 512", activeInfo.Size())
 	}
+}
+
+func TestAuditLoggerScrubbingQuotedAndDelimitedCredentials(t *testing.T) {
+	stateDir := t.TempDir()
+	logger, err := NewAuditLogger(stateDir)
+	if err != nil {
+		t.Fatalf("NewAuditLogger: %v", err)
+	}
+	logger.RegisterSecret("dyn-secret-123")
+
+	scrubCases := []struct {
+		name      string
+		input     string
+		want      string
+		forbidden []string
+	}{
+		{
+			name:      "double-quoted basicauth flag",
+			input:     `dserve -basicauth "user:pass" -port 8080`,
+			want:      `dserve -basicauth [REDACTED] -port 8080`,
+			forbidden: []string{"user:pass"},
+		},
+		{
+			name:      "single-quoted basicauth flag",
+			input:     `dserve --basicauth='user:pass' -port 8080`,
+			want:      `dserve --basicauth=[REDACTED] -port 8080`,
+			forbidden: []string{"user:pass"},
+		},
+		{
+			name:      "unquoted basicauth password containing quote",
+			input:     `dserve -basicauth user:p"ass -port 8080`,
+			want:      `dserve -basicauth [REDACTED] -port 8080`,
+			forbidden: []string{`user:p"ass`, `user:p`, `ass`},
+		},
+		{
+			name:      "double-quoted basicauth with escaped quote",
+			input:     `dserve -basicauth "user:p\"ass" -port 8080`,
+			want:      `dserve -basicauth [REDACTED] -port 8080`,
+			forbidden: []string{`user:p`, `ass`},
+		},
+		{
+			name:      "authorization header with quoted bearer token",
+			input:     `Authorization: Bearer "tok"`,
+			want:      `Authorization: [REDACTED]`,
+			forbidden: []string{"tok"},
+		},
+		{
+			name:      "authorization header with digest params",
+			input:     `Authorization: Digest username="u", response="secret"`,
+			want:      `Authorization: [REDACTED]`,
+			forbidden: []string{"secret", `username="u"`},
+		},
+		{
+			name:      "authorization header with comma delimiter",
+			input:     `Authorization: Bearer tok,extra`,
+			want:      `Authorization: [REDACTED]`,
+			forbidden: []string{"tok", "extra"},
+		},
+		{
+			name:      "quoted bearer and basic values",
+			input:     `Bearer "quoted-bearer" Basic 'quoted-basic'`,
+			want:      `Bearer [REDACTED] Basic [REDACTED]`,
+			forbidden: []string{"quoted-bearer", "quoted-basic"},
+		},
+	}
+
+	for _, tc := range scrubCases {
+		t.Run("Scrub/"+tc.name, func(t *testing.T) {
+			got := logger.Scrub(tc.input)
+			if got != tc.want {
+				t.Fatalf("Scrub(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+			for _, secret := range tc.forbidden {
+				if strings.Contains(got, secret) {
+					t.Fatalf("Scrub(%q) leaked %q in %q", tc.input, secret, got)
+				}
+			}
+		})
+	}
+
+	// Verify Log writes scrubbed fields while keeping every quoted field boundary valid.
+	logger.Log("INFO", "scrub_regression",
+		"cli_dq", `dserve -basicauth "user:pass"`,
+		"cli_sq", `dserve --basicauth='user:pass'`,
+		"cli_midq", `dserve -basicauth user:p"ass`,
+		"auth_bearer_q", `Authorization: Bearer "tok"`,
+		"auth_digest", `Authorization: Digest username="u", response="secret"`,
+		"-basicauth", "kv-admin:kv-pass",
+		"--basicauth", "kv-root:kv-hunter2",
+		"empty_flag", "dserve -basicauth=",
+		"after", "visible",
+	)
+	if err := logger.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(stateDir, "daemon.log"))
+	if err != nil {
+		t.Fatalf("read daemon.log: %v", err)
+	}
+	line := strings.TrimSuffix(string(raw), "\n")
+	if strings.ContainsAny(line, "\r\n") {
+		t.Fatalf("expected single LF-terminated line, got %q", string(raw))
+	}
+
+	forbiddenLogged := []string{
+		"user:pass",
+		`user:p"ass`,
+		`user:p`,
+		`"tok"`,
+		"tok",
+		"secret",
+		"kv-admin:kv-pass",
+		"kv-root:kv-hunter2",
+	}
+	for _, secret := range forbiddenLogged {
+		if strings.Contains(line, secret) {
+			t.Fatalf("daemon.log leaked %q:\n%s", secret, line)
+		}
+	}
+
+	fields := parseAuditLogFields(t, line)
+	wantFields := map[string]string{
+		"cli_dq":        "dserve -basicauth [REDACTED]",
+		"cli_sq":        "dserve --basicauth=[REDACTED]",
+		"cli_midq":      "dserve -basicauth [REDACTED]",
+		"auth_bearer_q": "Authorization: [REDACTED]",
+		"auth_digest":   "Authorization: [REDACTED]",
+		"-basicauth":    "[REDACTED]",
+		"--basicauth":   "[REDACTED]",
+		"empty_flag":    "dserve -basicauth=",
+		"after":         "visible",
+	}
+	for k, wantVal := range wantFields {
+		if gotVal, ok := fields[k]; !ok || gotVal != wantVal {
+			t.Fatalf("field %q = %q (present=%v), want %q\nfull line: %s", k, gotVal, ok, wantVal, line)
+		}
+	}
+
+	// Verify post-quote safety pass directly against pre-formatted lines with escaped quotes and kv pairs.
+	formattedInput := `2026-01-01T00:00:00.000Z [INFO] direct cli="dserve -basicauth \"admin:supersecret\"" -basicauth="direct-user:direct-pass" hdr="Authorization: Digest username=\"u\", response=\"deadbeef\"" dyn="dyn-secret-123" tail="ok"`
+	formattedGot := scrubFormattedLine(formattedInput, []string{"dyn-secret-123"})
+	for _, secret := range []string{"admin:supersecret", "direct-user:direct-pass", "deadbeef", "dyn-secret-123"} {
+		if strings.Contains(formattedGot, secret) {
+			t.Fatalf("scrubFormattedLine leaked %q:\n%s", secret, formattedGot)
+		}
+	}
+	directFields := parseAuditLogFields(t, formattedGot)
+	if directFields["cli"] != "dserve -basicauth [REDACTED]" ||
+		directFields["-basicauth"] != "[REDACTED]" ||
+		directFields["hdr"] != "Authorization: [REDACTED]" ||
+		directFields["dyn"] != "[REDACTED]" ||
+		directFields["tail"] != "ok" {
+		t.Fatalf("unexpected direct scrubFormattedLine fields: %#v\nline: %s", directFields, formattedGot)
+	}
+}
+
+func parseAuditLogFields(t *testing.T, line string) map[string]string {
+	t.Helper()
+	// Skip "<ts> [<level>] <event>" prefix (three space-delimited tokens).
+	rest := line
+	for i := 0; i < 3; i++ {
+		idx := strings.IndexByte(rest, ' ')
+		if idx < 0 {
+			t.Fatalf("malformed audit log line header: %q", line)
+		}
+		rest = rest[idx+1:]
+	}
+
+	fields := make(map[string]string)
+	for len(rest) > 0 {
+		eq := strings.IndexByte(rest, '=')
+		if eq <= 0 || eq+1 >= len(rest) || rest[eq+1] != '"' {
+			t.Fatalf("malformed k=v field in audit log line at %q (full: %q)", rest, line)
+		}
+		key := rest[:eq]
+		qStart := eq + 1
+		qEnd := findClosingDoubleQuote(rest, qStart)
+		if qEnd < 0 {
+			t.Fatalf("unterminated quoted value for key %q in %q", key, line)
+		}
+		val, err := strconv.Unquote(rest[qStart : qEnd+1])
+		if err != nil {
+			t.Fatalf("invalid Go-quoted value for key %q (%s): %v", key, rest[qStart:qEnd+1], err)
+		}
+		fields[key] = val
+		rest = rest[qEnd+1:]
+		if len(rest) > 0 {
+			if rest[0] != ' ' {
+				t.Fatalf("expected space delimiter after key %q value in %q", key, line)
+			}
+			rest = rest[1:]
+		}
+	}
+	return fields
 }
 
 func assertNoTempFiles(t *testing.T, dir string) {

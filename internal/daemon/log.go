@@ -25,10 +25,16 @@ const (
 )
 
 var (
-	reAuthorizationHeader = regexp.MustCompile(`(?i)\bAuthorization\s*:\s*[^\r\n,;"']+`)
-	reBearerToken         = regexp.MustCompile(`(?i)\bBearer\s+[^\s"']+`)
-	reBasicAuthValue      = regexp.MustCompile(`(?i)\bBasic\s+[^\s"']+`)
-	reBasicAuthFlag       = regexp.MustCompile(`(?i)(-{1,2}basicauth(?:=|\s+))[^\s"']+`)
+	reAuthorizationHeader = regexp.MustCompile(`(?i)\bAuthorization[ \t]*:[ \t]*[^\r\n]+`)
+	reBearerToken         = regexp.MustCompile(`(?i)\bBearer[ \t]+(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s]+)`)
+	reBasicAuthValue      = regexp.MustCompile(`(?i)\bBasic[ \t]+(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s]+)`)
+	reBasicAuthFlag       = regexp.MustCompile(`(?i)(-{1,2}basicauth(?:=|[ \t]+))(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s]+)`)
+
+	// Quote-safe fallback patterns for malformed/unclosed quoted slices inside a formatted log line.
+	reQuotedAuthorizationHeader = regexp.MustCompile(`(?i)\bAuthorization[ \t]*:[ \t]*(?:\\.|[^"\\\r\n])+`)
+	reQuotedBearerToken         = regexp.MustCompile(`(?i)\bBearer[ \t]+(?:\\"(?:\\\\(?:\\.|[^"\\])|\\[^"\\]|[^"\\])*\\"|'[^']*'|(?:\\.|[^"\\\s])+)`)
+	reQuotedBasicAuthValue      = regexp.MustCompile(`(?i)\bBasic[ \t]+(?:\\"(?:\\\\(?:\\.|[^"\\])|\\[^"\\]|[^"\\])*\\"|'[^']*'|(?:\\.|[^"\\\s])+)`)
+	reQuotedBasicAuthFlag       = regexp.MustCompile(`(?i)(-{1,2}basicauth(?:=|[ \t]+))(?:\\"(?:\\\\(?:\\.|[^"\\])|\\[^"\\]|[^"\\])*\\"|'[^']*'|(?:\\.|[^"\\\s])+)`)
 )
 
 // AuditLogger writes secret-scrubbed, size-rotated structured lines to <stateDir>/daemon.log.
@@ -109,10 +115,10 @@ func (l *AuditLogger) Scrub(s string) string {
 	l.mu.Lock()
 	secrets := append([]string(nil), l.secrets...)
 	l.mu.Unlock()
-	return scrubString(s, secrets)
+	return scrubRaw(s, secrets)
 }
 
-func scrubString(s string, secrets []string) string {
+func scrubRaw(s string, secrets []string) string {
 	for _, sec := range secrets {
 		if sec != "" && strings.Contains(s, sec) {
 			s = strings.ReplaceAll(s, sec, redactedPlaceholder)
@@ -122,6 +128,102 @@ func scrubString(s string, secrets []string) string {
 	s = reBearerToken.ReplaceAllString(s, "Bearer "+redactedPlaceholder)
 	s = reBasicAuthValue.ReplaceAllString(s, "Basic "+redactedPlaceholder)
 	s = reBasicAuthFlag.ReplaceAllString(s, "${1}"+redactedPlaceholder)
+	return s
+}
+
+func scrubFormattedLine(line string, secrets []string) string {
+	var b strings.Builder
+	b.Grow(len(line))
+
+	i := 0
+	for i < len(line) {
+		relQuote := strings.IndexByte(line[i:], '"')
+		if relQuote < 0 {
+			b.WriteString(scrubRaw(line[i:], secrets))
+			break
+		}
+		quoteStart := i + relQuote
+		prefix := line[i:quoteStart]
+		quoteEnd := findClosingDoubleQuote(line, quoteStart)
+		if quoteEnd < 0 {
+			b.WriteString(scrubFormattedPrefix(prefix, secrets))
+			b.WriteByte('"')
+			b.WriteString(scrubQuotedInnerFallback(line[quoteStart+1:], secrets))
+			break
+		}
+
+		b.WriteString(scrubFormattedPrefix(prefix, secrets))
+		quoted := line[quoteStart : quoteEnd+1]
+		if isRedactedLogKeyPrefix(prefix) {
+			b.WriteString(strconv.Quote(redactedPlaceholder))
+		} else if unquoted, err := strconv.Unquote(quoted); err == nil {
+			b.WriteString(strconv.Quote(scrubRaw(unquoted, secrets)))
+		} else {
+			b.WriteByte('"')
+			b.WriteString(scrubQuotedInnerFallback(line[quoteStart+1:quoteEnd], secrets))
+			b.WriteByte('"')
+		}
+		i = quoteEnd + 1
+	}
+
+	return b.String()
+}
+
+func findClosingDoubleQuote(s string, openIdx int) int {
+	escaped := false
+	for i := openIdx + 1; i < len(s); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		switch s[i] {
+		case '\\':
+			escaped = true
+		case '"':
+			return i
+		}
+	}
+	return -1
+}
+
+func scrubFormattedPrefix(prefix string, secrets []string) string {
+	if strings.HasSuffix(prefix, "=") {
+		return scrubRaw(prefix[:len(prefix)-1], secrets) + "="
+	}
+	return scrubRaw(prefix, secrets)
+}
+
+func isRedactedLogKeyPrefix(prefix string) bool {
+	if !strings.HasSuffix(prefix, "=") {
+		return false
+	}
+	key := prefix[:len(prefix)-1]
+	if idx := strings.LastIndexAny(key, " \t"); idx >= 0 {
+		key = key[idx+1:]
+	}
+	return strings.EqualFold(key, "-basicauth") ||
+		strings.EqualFold(key, "--basicauth") ||
+		strings.EqualFold(key, "authorization:")
+}
+
+func scrubQuotedInnerFallback(s string, secrets []string) string {
+	for _, sec := range secrets {
+		if sec == "" {
+			continue
+		}
+		escaped := strconv.Quote(sec)
+		escaped = escaped[1 : len(escaped)-1]
+		if strings.Contains(s, escaped) {
+			s = strings.ReplaceAll(s, escaped, redactedPlaceholder)
+		}
+		if !strings.ContainsAny(sec, "\"\\") && strings.Contains(s, sec) {
+			s = strings.ReplaceAll(s, sec, redactedPlaceholder)
+		}
+	}
+	s = reQuotedAuthorizationHeader.ReplaceAllString(s, "Authorization: "+redactedPlaceholder)
+	s = reQuotedBearerToken.ReplaceAllString(s, "Bearer "+redactedPlaceholder)
+	s = reQuotedBasicAuthValue.ReplaceAllString(s, "Basic "+redactedPlaceholder)
+	s = reQuotedBasicAuthFlag.ReplaceAllString(s, "${1}"+redactedPlaceholder)
 	return s
 }
 
@@ -149,11 +251,11 @@ func (l *AuditLogger) Log(level, event string, kv ...any) {
 	}
 
 	ts := time.Now().UTC().Format(logTimeFormat)
-	cleanLevel := sanitizeLogToken(scrubString(level, l.secrets))
+	cleanLevel := sanitizeLogToken(scrubRaw(level, l.secrets))
 	if cleanLevel == "" {
 		cleanLevel = "INFO"
 	}
-	cleanEvent := sanitizeLogToken(scrubString(event, l.secrets))
+	cleanEvent := sanitizeLogToken(scrubRaw(event, l.secrets))
 	if cleanEvent == "" {
 		cleanEvent = "event"
 	}
@@ -167,7 +269,7 @@ func (l *AuditLogger) Log(level, event string, kv ...any) {
 	b.WriteString(cleanEvent)
 
 	for i := 0; i < len(kv); i += 2 {
-		key := sanitizeLogToken(scrubString(fmt.Sprint(kv[i]), l.secrets))
+		key := sanitizeLogToken(scrubRaw(fmt.Sprint(kv[i]), l.secrets))
 		if key == "" {
 			key = "arg"
 		}
@@ -178,14 +280,14 @@ func (l *AuditLogger) Log(level, event string, kv ...any) {
 			rawVal = "<missing>"
 		}
 		// Scrub before quoting so escaping cannot break secret/pattern matching.
-		scrubbedVal := scrubString(rawVal, l.secrets)
+		scrubbedVal := scrubRaw(rawVal, l.secrets)
 		b.WriteByte(' ')
 		b.WriteString(key)
 		b.WriteByte('=')
 		b.WriteString(strconv.Quote(scrubbedVal))
 	}
 
-	line := scrubString(b.String(), l.secrets)
+	line := scrubFormattedLine(b.String(), l.secrets)
 	line = strings.ReplaceAll(line, "\r", "")
 	line = strings.ReplaceAll(line, "\n", "")
 	line += "\n"
