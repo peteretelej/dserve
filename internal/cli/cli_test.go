@@ -762,6 +762,199 @@ func TestCompiledBinaryDaemonLifecycleAndPortPinning(t *testing.T) {
 	}
 }
 
+func TestUpPreStatPathValidationDoesNotSpawnDaemon(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("DSERVE_HOME", stateDir)
+	t.Setenv("DSERVE_OUTPUT", "")
+
+	cases := []struct {
+		name string
+		path string
+	}{
+		{name: "empty_path", path: ""},
+		{name: "posix_unc_path", path: "//server/share"},
+		{name: "windows_unc_path", path: `\\server\share`},
+		{name: "file_uri", path: "file:///tmp/demo"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stdout, stderr := runCLI("up", tc.path)
+			if code != 2 {
+				t.Fatalf("up %q exit=%d, want 2 (stdout=%q stderr=%q)", tc.path, code, stdout, stderr)
+			}
+			if !strings.Contains(stderr, "[INVALID_PATH]") {
+				t.Errorf("up %q expected [INVALID_PATH] in stderr, got %q", tc.path, stderr)
+			}
+			if stdout != "" {
+				t.Errorf("up %q expected empty stdout, got %q", tc.path, stdout)
+			}
+		})
+	}
+
+	if _, err := os.Stat(filepath.Join(stateDir, "daemon.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid pre-stat up paths must not spawn daemon, daemon.json stat err=%v", err)
+	}
+}
+
+func TestDownAndReloadBareRelativeTargetUsesCallerCWD(t *testing.T) {
+	stateDir := t.TempDir()
+	projectA := t.TempDir()
+	projectB := t.TempDir()
+	distA := filepath.Join(projectA, "dist")
+	distB := filepath.Join(projectB, "dist")
+	if err := os.MkdirAll(distA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(distB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(distA, "index.html"), []byte("<h1>A</h1>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(distB, "index.html"), []byte("<h1>B</h1>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	binName := "dserve"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(t.TempDir(), binName)
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
+	buildCmd.Dir = repoRoot
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build test binary: %v\n%s", err, string(out))
+	}
+
+	runBinIn := func(dir string, args ...string) (int, string, string) {
+		cmd := exec.Command(binPath, args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "DSERVE_HOME="+stateDir, "DSERVE_OUTPUT=")
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		err := cmd.Run()
+		code := 0
+		if err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				code = exitErr.ExitCode()
+			} else {
+				t.Fatalf("exec %v in %s failed: %v", args, dir, err)
+			}
+		}
+		return code, outBuf.String(), errBuf.String()
+	}
+
+	// Start the daemon with CWD set to projectA so its process CWD contains a "dist" directory.
+	port := reserveFreePort(t)
+	fgCmd := exec.Command(binPath, "daemon", "start", "--foreground", "--port", strconv.Itoa(port))
+	fgCmd.Dir = projectA
+	fgCmd.Env = append(os.Environ(), "DSERVE_HOME="+stateDir, "DSERVE_OUTPUT=")
+	if err := fgCmd.Start(); err != nil {
+		t.Fatalf("start foreground daemon: %v", err)
+	}
+	fgDone := make(chan error, 1)
+	go func() { fgDone <- fgCmd.Wait() }()
+	t.Cleanup(func() {
+		_, _, _ = runBinIn(projectA, "daemon", "stop")
+		select {
+		case <-fgDone:
+		case <-time.After(5 * time.Second):
+			_ = fgCmd.Process.Kill()
+			<-fgDone
+		}
+	})
+
+	deadline := time.Now().Add(3 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		sCode, sOut, _ := runBinIn(projectA, "daemon", "status", "--json")
+		var st daemonStatusOutput
+		if sCode == 0 && json.Unmarshal([]byte(sOut), &st) == nil && st.Running {
+			ready = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("foreground daemon did not become ready within 3s")
+	}
+
+	// Mount projectA/dist from projectA.
+	code, stdout, stderr := runBinIn(projectA, "up", "./dist", "--json")
+	if code != 0 {
+		t.Fatalf("up projectA/dist failed exit=%d stderr=%q", code, stderr)
+	}
+	var mountA mount.ServeResult
+	if err := json.Unmarshal([]byte(stdout), &mountA); err != nil {
+		t.Fatalf("decode mountA: %v (%q)", err, stdout)
+	}
+
+	// Before projectB/dist is mounted, bare "dist" from projectB must NOT hit daemon-CWD projectA/dist.
+	code, _, stderr = runBinIn(projectB, "reload", "dist", "--json")
+	if code != 3 || !strings.Contains(stderr, "[NOT_FOUND]") {
+		t.Fatalf("reload dist from projectB without mountB: exit=%d stderr=%q, want exit 3 [NOT_FOUND]", code, stderr)
+	}
+	code, stdout, stderr = runBinIn(projectB, "down", "dist", "--json")
+	if code != 0 {
+		t.Fatalf("down dist from projectB without mountB failed exit=%d stderr=%q", code, stderr)
+	}
+	var noStop daemon.StopResponse
+	if err := json.Unmarshal([]byte(stdout), &noStop); err != nil || noStop.Stopped || len(noStop.Removed) != 0 {
+		t.Fatalf("down dist from projectB unexpectedly stopped daemon-CWD mount: %q (%v)", stdout, err)
+	}
+
+	// Now mount projectB/dist from projectB and verify reload/down target projectB/dist only.
+	code, stdout, stderr = runBinIn(projectB, "up", "./dist", "--json")
+	if code != 0 {
+		t.Fatalf("up projectB/dist failed exit=%d stderr=%q", code, stderr)
+	}
+	var mountB mount.ServeResult
+	if err := json.Unmarshal([]byte(stdout), &mountB); err != nil {
+		t.Fatalf("decode mountB: %v (%q)", err, stdout)
+	}
+
+	code, stdout, stderr = runBinIn(projectB, "reload", "dist", "--json")
+	if code != 0 {
+		t.Fatalf("reload dist from projectB failed exit=%d stderr=%q", code, stderr)
+	}
+	var relResp daemon.ReloadResponse
+	if err := json.Unmarshal([]byte(stdout), &relResp); err != nil || relResp.Matched != 1 {
+		t.Fatalf("unexpected reload response from projectB: %q (%v)", stdout, err)
+	}
+
+	code, stdout, stderr = runBinIn(projectB, "down", "dist", "--json")
+	if code != 0 {
+		t.Fatalf("down dist from projectB failed exit=%d stderr=%q", code, stderr)
+	}
+	var stopResp daemon.StopResponse
+	if err := json.Unmarshal([]byte(stdout), &stopResp); err != nil || !stopResp.Stopped || len(stopResp.Removed) != 1 {
+		t.Fatalf("unexpected down response from projectB: %q (%v)", stdout, err)
+	}
+	if stopResp.Removed[0].ID != mountB.MountID {
+		t.Fatalf("down dist from projectB stopped %q, want projectB mount %q (projectA mount is %q)", stopResp.Removed[0].ID, mountB.MountID, mountA.MountID)
+	}
+
+	// Verify projectA/dist is still active.
+	code, stdout, stderr = runBinIn(projectB, "ls", "--json")
+	if code != 0 {
+		t.Fatalf("ls failed exit=%d stderr=%q", code, stderr)
+	}
+	var remaining []mount.MountRecord
+	if err := json.Unmarshal([]byte(stdout), &remaining); err != nil {
+		t.Fatalf("decode ls: %v (%q)", err, stdout)
+	}
+	if len(remaining) != 1 || remaining[0].ID != mountA.MountID {
+		t.Fatalf("expected only projectA mount %q remaining, got %+v", mountA.MountID, remaining)
+	}
+}
+
 func TestConfigInvalidExitCode2(t *testing.T) {
 	stateDir := t.TempDir()
 	t.Setenv("DSERVE_HOME", stateDir)

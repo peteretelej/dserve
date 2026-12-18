@@ -173,6 +173,9 @@ Flags:
 	if fs.NArg() == 1 {
 		targetPath = fs.Arg(0)
 	}
+	if err := security.ValidatePreStatPath(targetPath); err != nil {
+		return writeError(stderr, err)
+	}
 	absPath, err := filepath.Abs(targetPath)
 	if err != nil {
 		return writeError(stderr, security.WrapError(

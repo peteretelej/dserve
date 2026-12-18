@@ -461,6 +461,71 @@ func TestResolveTargetRemoveAndAmbiguity(t *testing.T) {
 	}
 }
 
+func TestResolveTargetIgnoresRelativeDaemonCWD(t *testing.T) {
+	root := t.TempDir()
+	projA := makeMountFixtureDir(t, root, "projA")
+	distA := makeMountFixtureDir(t, projA, "dist")
+	projB := makeMountFixtureDir(t, root, "projB")
+	distB := makeMountFixtureDir(t, projB, "dist")
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	if err := os.Chdir(projA); err != nil {
+		t.Fatalf("Chdir projA: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	reg := NewRegistry(RegistryConfig{
+		HMACSalt:   []byte("rel-cwd-test-salt-12345678901234"),
+		PolicyOpts: testPolicyOpts(t, root),
+		URLCfg:     URLConfig{Port: 9012},
+	})
+	defer reg.Close(context.Background())
+
+	mountA, err := reg.Serve(ServeRequest{Path: distA})
+	if err != nil {
+		t.Fatalf("Serve distA: %v", err)
+	}
+	mountB, err := reg.Serve(ServeRequest{Path: distB})
+	if err != nil {
+		t.Fatalf("Serve distB: %v", err)
+	}
+
+	// Non-absolute targets must never resolve against the daemon process CWD (projA).
+	for _, rel := range []string{"dist", "./dist"} {
+		if _, err := reg.ResolveTarget(rel); security.CodeOf(err) != security.CodeNotFound {
+			t.Fatalf("ResolveTarget(%q) = %v, want NOT_FOUND", rel, err)
+		}
+		if _, err := reg.Remove(rel, false); security.CodeOf(err) != security.CodeNotFound {
+			t.Fatalf("Remove(%q) = %v, want NOT_FOUND", rel, err)
+		}
+		if _, _, err := reg.Reload(rel, false); security.CodeOf(err) != security.CodeNotFound {
+			t.Fatalf("Reload(%q) = %v, want NOT_FOUND", rel, err)
+		}
+	}
+
+	// Absolute paths still match their respective mounts.
+	recs, err := reg.ResolveTarget(distB)
+	if err != nil || len(recs) != 1 || recs[0].ID != mountB.MountID {
+		t.Fatalf("ResolveTarget(distB) = (%+v, %v), want %q", recs, err, mountB.MountID)
+	}
+	recs, err = reg.ResolveTarget(distA)
+	if err != nil || len(recs) != 1 || recs[0].ID != mountA.MountID {
+		t.Fatalf("ResolveTarget(distA) = (%+v, %v), want %q", recs, err, mountA.MountID)
+	}
+
+	// Exact mount names still match even when identical to a relative directory name.
+	if _, err := reg.Serve(ServeRequest{Path: distB, Name: "dist"}); err != nil {
+		t.Fatalf("name distB: %v", err)
+	}
+	recs, err = reg.ResolveTarget("dist")
+	if err != nil || len(recs) != 1 || recs[0].ID != mountB.MountID {
+		t.Fatalf("ResolveTarget(exact name dist) = (%+v, %v), want %q", recs, err, mountB.MountID)
+	}
+}
+
 func TestBuildNoLiveURLAndURLFormatting(t *testing.T) {
 	got, err := BuildNoLiveURL("http://localhost:9012/m/abc/index.html?a=1&b=2#/route?tab=3")
 	if err != nil {

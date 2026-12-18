@@ -679,10 +679,11 @@ func normalizeTargetPath(raw string) (string, bool) {
 	if raw == "" || strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
 		return "", false
 	}
-	abs, err := filepath.Abs(filepath.FromSlash(raw))
-	if err != nil {
+	p := filepath.FromSlash(raw)
+	if !filepath.IsAbs(p) {
 		return "", false
 	}
+	abs := filepath.Clean(p)
 	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
 		return filepath.Clean(resolved), true
 	}
@@ -692,7 +693,7 @@ func normalizeTargetPath(raw string) (string, bool) {
 			return filepath.Clean(filepath.Join(resolvedParent, filepath.Base(abs))), true
 		}
 	}
-	return filepath.Clean(abs), true
+	return abs, true
 }
 
 func sameMountPath(a, b string) bool {
