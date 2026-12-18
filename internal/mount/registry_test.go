@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -523,6 +524,68 @@ func TestResolveTargetIgnoresRelativeDaemonCWD(t *testing.T) {
 	recs, err = reg.ResolveTarget("dist")
 	if err != nil || len(recs) != 1 || recs[0].ID != mountB.MountID {
 		t.Fatalf("ResolveTarget(exact name dist) = (%+v, %v), want %q", recs, err, mountB.MountID)
+	}
+}
+
+func TestNormalizeTargetPathPreStatRejection(t *testing.T) {
+	root := t.TempDir()
+	dir := makeMountFixtureDir(t, root, "site")
+	writeFixtureFile(t, dir, "index.html", "<h1>Site</h1>")
+
+	reg := NewRegistry(RegistryConfig{
+		HMACSalt:   []byte("prestat-target-salt-123456789012"),
+		PolicyOpts: testPolicyOpts(t, root),
+		URLCfg:     URLConfig{Port: 9012},
+	})
+	defer reg.Close(context.Background())
+
+	served, err := reg.Serve(ServeRequest{Path: dir, Name: "docs:v1"})
+	if err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+
+	unsafeTargets := []string{
+		`\\192.0.2.1\share\dir`,
+		`//192.0.2.1/share/dir`,
+		`\\?\UNC\192.0.2.1\share`,
+		`\\.\pipe\dserve`,
+		`file:///tmp/site`,
+		filepath.Join(dir, "index.html:stream"),
+		filepath.Join(dir, "CON"),
+		filepath.Join(dir, "bad\x00dir"),
+	}
+	if runtime.GOOS == "windows" {
+		unsafeTargets = append(unsafeTargets, `\\?\`+dir)
+	}
+
+	start := time.Now()
+	for _, raw := range unsafeTargets {
+		if got, ok := normalizeTargetPath(raw); ok || got != "" {
+			t.Fatalf("normalizeTargetPath(%q) = (%q, %v), want (\"\", false)", raw, got, ok)
+		}
+		if _, err := reg.ResolveTarget(raw); security.CodeOf(err) != security.CodeNotFound {
+			t.Fatalf("ResolveTarget(%q) = %v, want NOT_FOUND", raw, err)
+		}
+		if _, err := reg.Remove(raw, false); security.CodeOf(err) != security.CodeNotFound {
+			t.Fatalf("Remove(%q) = %v, want NOT_FOUND", raw, err)
+		}
+		if _, _, err := reg.Reload(raw, false); security.CodeOf(err) != security.CodeNotFound {
+			t.Fatalf("Reload(%q) = %v, want NOT_FOUND", raw, err)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("unsafe target checks took %v, expected immediate pre-stat rejection without filesystem/network I/O", elapsed)
+	}
+
+	// Friendly names that fail path pre-stat (e.g., containing ':') still resolve by exact name.
+	recs, err := reg.ResolveTarget("docs:v1")
+	if err != nil || len(recs) != 1 || recs[0].ID != served.MountID {
+		t.Fatalf("ResolveTarget(friendly name) = (%+v, %v), want %q", recs, err, served.MountID)
+	}
+	// Valid local absolute path still resolves normally.
+	recs, err = reg.ResolveTarget(dir)
+	if err != nil || len(recs) != 1 || recs[0].ID != served.MountID {
+		t.Fatalf("ResolveTarget(dir) = (%+v, %v), want %q", recs, err, served.MountID)
 	}
 }
 

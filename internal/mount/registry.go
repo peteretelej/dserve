@@ -679,6 +679,9 @@ func normalizeTargetPath(raw string) (string, bool) {
 	if raw == "" || strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
 		return "", false
 	}
+	if err := security.ValidatePreStatPath(raw); err != nil {
+		return "", false
+	}
 	p := filepath.FromSlash(raw)
 	if !filepath.IsAbs(p) {
 		return "", false

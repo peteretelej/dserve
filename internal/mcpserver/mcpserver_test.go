@@ -874,3 +874,94 @@ func TestSessionRuntimeStickyFallbackAndFailClosedErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestStopServeAndReloadRejectPreStatTargetsWithoutBlocking(t *testing.T) {
+	t.Parallel()
+
+	stateDir := filepath.Join(t.TempDir(), "state")
+	startTestDaemon(t, stateDir, "4.0.0-test")
+
+	siteDir := filepath.Join(t.TempDir(), "site")
+	if err := os.MkdirAll(siteDir, 0o755); err != nil {
+		t.Fatalf("mkdir site: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(siteDir, "index.html"), []byte("<html><body>OK</body></html>"), 0o644); err != nil {
+		t.Fatalf("write index.html: %v", err)
+	}
+
+	srv := New(Options{StateDir: stateDir, Version: "4.0.0-test"})
+	cs, _, _ := connectTestMCP(t, srv)
+
+	serveCall, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "serve",
+		Arguments: map[string]any{"path": siteDir},
+	})
+	if err != nil {
+		t.Fatalf("CallTool serve: %v", err)
+	}
+	if serveCall.IsError {
+		t.Fatalf("serve failed: %s", firstTextContent(t, serveCall))
+	}
+	served := decodeStructured[ServeOutput](t, serveCall)
+
+	unsafeTargets := []string{
+		`\\192.0.2.1\share\dir`,
+		`//192.0.2.1/share/dir`,
+		`\\?\UNC\192.0.2.1\share`,
+		`\\.\pipe\dserve`,
+	}
+	if runtime.GOOS == "windows" {
+		unsafeTargets = append(unsafeTargets, `\\?\`+siteDir)
+	}
+
+	start := time.Now()
+	for _, target := range unsafeTargets {
+		callCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+
+		stopCall, err := cs.CallTool(callCtx, &mcp.CallToolParams{
+			Name:      "stop_serve",
+			Arguments: map[string]any{"target": target},
+		})
+		if err != nil {
+			cancel()
+			t.Fatalf("CallTool stop_serve(%q): %v", target, err)
+		}
+		if stopCall.IsError {
+			cancel()
+			t.Fatalf("stop_serve(%q) returned unexpected error: %s", target, firstTextContent(t, stopCall))
+		}
+		stopped := decodeStructured[daemon.StopResponse](t, stopCall)
+		if stopped.Stopped || len(stopped.Removed) != 0 {
+			cancel()
+			t.Fatalf("stop_serve(%q) = %+v, want stopped:false with no removed mounts", target, stopped)
+		}
+
+		reloadCall, err := cs.CallTool(callCtx, &mcp.CallToolParams{
+			Name:      "reload",
+			Arguments: map[string]any{"target": target},
+		})
+		cancel()
+		if err != nil {
+			t.Fatalf("CallTool reload(%q): %v", target, err)
+		}
+		if !reloadCall.IsError || !strings.Contains(firstTextContent(t, reloadCall), security.CodeNotFound) {
+			t.Fatalf("reload(%q): got IsError=%v text=%q, want [%s]", target, reloadCall.IsError, firstTextContent(t, reloadCall), security.CodeNotFound)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("unsafe MCP stop_serve/reload targets took %v, expected immediate pre-stat rejection without SMB/device stalls", elapsed)
+	}
+
+	// Verify active mount remained intact.
+	listCall, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "list_serves",
+		Arguments: map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("CallTool list_serves: %v", err)
+	}
+	listed := decodeStructured[daemon.ListResponse](t, listCall)
+	if len(listed.Mounts) != 1 || listed.Mounts[0].ID != served.MountID {
+		t.Fatalf("expected active mount %q to remain intact, got %+v", served.MountID, listed.Mounts)
+	}
+}
