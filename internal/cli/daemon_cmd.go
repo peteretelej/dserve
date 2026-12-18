@@ -220,12 +220,15 @@ Flags:
 	client := daemon.NewClient()
 	_, st, probeErr := client.Probe(ctx, "")
 	if probeErr != nil {
+		if daemon.IsProbeErrorIndeterminate(probeErr) {
+			return writeError(stderr, mapDaemonError(probeErr))
+		}
 		return writeDaemonStopOutput(stdout, stderr, mode, daemonStopOutput{Stopped: false, Running: false})
 	}
 
 	if err := client.Shutdown(ctx, st, false); err != nil {
 		// If the daemon exited concurrently before responding, treat as stopped.
-		if _, _, reErr := client.Probe(ctx, ""); reErr != nil {
+		if _, _, reErr := client.Probe(ctx, ""); reErr != nil && !daemon.IsProbeErrorIndeterminate(reErr) {
 			return writeDaemonStopOutput(stdout, stderr, mode, daemonStopOutput{Stopped: true, Running: false, PID: st.PID})
 		}
 		return writeError(stderr, err)
@@ -329,9 +332,14 @@ Flags:
 
 	ctx := context.Background()
 	client := daemon.NewClient()
-	if _, st, probeErr := client.Probe(ctx, stateDir); probeErr == nil {
+	_, st, probeErr := client.Probe(ctx, stateDir)
+	if probeErr != nil {
+		if daemon.IsProbeErrorIndeterminate(probeErr) {
+			return writeError(stderr, mapDaemonError(probeErr))
+		}
+	} else {
 		if err := client.Shutdown(ctx, st, false); err != nil {
-			if _, _, reErr := client.Probe(ctx, stateDir); reErr == nil {
+			if _, _, reErr := client.Probe(ctx, stateDir); reErr == nil || daemon.IsProbeErrorIndeterminate(reErr) {
 				return writeError(stderr, err)
 			}
 		}

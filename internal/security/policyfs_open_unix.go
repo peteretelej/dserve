@@ -11,6 +11,10 @@ import (
 	"syscall"
 )
 
+func canonicalizeFinalPath(p string) string {
+	return p
+}
+
 func verifyOpenedRoot(canonicalDir string, root *os.Root) error {
 	dot, err := root.Open(".")
 	if err != nil {

@@ -106,6 +106,22 @@ func stripWinExtendedPrefix(p string) string {
 	return strings.TrimPrefix(p, `\\?\`)
 }
 
+// canonicalizeFinalPath resolves Windows subst virtual drives and final volume
+// paths via GetFinalPathNameByHandleW so Stage 1 paths match verifyOpenedRoot.
+func canonicalizeFinalPath(p string) string {
+	f, err := os.Open(p)
+	if err != nil {
+		return p
+	}
+	defer f.Close()
+	finalPath, err := getFinalPathByHandle(syscall.Handle(f.Fd()))
+	runtime.KeepAlive(f)
+	if err != nil || finalPath == "" {
+		return p
+	}
+	return finalPath
+}
+
 func openNoFollowSegments(_ string, root *os.Root, _ string, parts []string, _ bool) (*os.File, fs.FileInfo, error) {
 	rootDir, err := root.Open(".")
 	if err != nil {

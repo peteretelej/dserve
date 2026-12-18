@@ -21,6 +21,7 @@ type PolicyFS struct {
 	AllowDotfiles         bool
 	HomeDir               string
 	StateDir              string
+	DefaultStateDir       string
 	EnforceProtectedPaths bool
 }
 
@@ -44,6 +45,7 @@ func NewPolicyFS(target MountTarget, allowDotfiles bool) PolicyFS {
 		AllowDotfiles:         allowDotfiles,
 		HomeDir:               homeDir,
 		StateDir:              stateDir,
+		DefaultStateDir:       defaultStateDirForOS(homeDir, runtime.GOOS),
 		EnforceProtectedPaths: true,
 	}
 }
@@ -69,7 +71,7 @@ func NewLegacyPolicyFS(dir string, allowDotfiles bool) (PolicyFS, error) {
 	if err != nil {
 		return PolicyFS{}, fmt.Errorf("canonicalize legacy directory %q: %w", dir, err)
 	}
-	resolved = filepath.Clean(resolved)
+	resolved = filepath.Clean(canonicalizeFinalPath(resolved))
 	info, err := os.Stat(resolved)
 	if err != nil {
 		return PolicyFS{}, fmt.Errorf("stat legacy directory %q: %w", dir, err)
@@ -99,7 +101,14 @@ func (p PolicyFS) openVerifiedRoot() (*os.Root, error) {
 	return root, nil
 }
 
-func (p PolicyFS) isProtectedRelPath(rel string) bool {
+func (p PolicyFS) resolvedDefaultStateDir() string {
+	if p.DefaultStateDir != "" || p.HomeDir == "" {
+		return p.DefaultStateDir
+	}
+	return defaultStateDirForOS(p.HomeDir, runtime.GOOS)
+}
+
+func (p PolicyFS) isProtectedRelPathWithDefault(rel, defaultState string) bool {
 	if !p.EnforceProtectedPaths {
 		return false
 	}
@@ -107,7 +116,11 @@ func (p PolicyFS) isProtectedRelPath(rel string) bool {
 	if rel != "" && rel != "." {
 		fullPath = filepath.Join(p.CanonicalDir, filepath.FromSlash(rel))
 	}
-	return isProtectedCanonicalPathForOS(fullPath, p.HomeDir, p.StateDir, runtime.GOOS, p.Scope)
+	return isProtectedCanonicalPathForOS(fullPath, p.HomeDir, p.StateDir, defaultState, runtime.GOOS, p.Scope)
+}
+
+func (p PolicyFS) isProtectedRelPath(rel string) bool {
+	return p.isProtectedRelPathWithDefault(rel, p.resolvedDefaultStateDir())
 }
 
 func (p PolicyFS) validateInTreeSymlinks(root *os.Root, norm string, allowDotfiles bool) (string, error) {
@@ -230,7 +243,8 @@ func (p PolicyFS) Open(rel string) (*os.File, fs.FileInfo, func(), error) {
 	if err := ValidateRequestRelPath(norm, p.AllowDotfiles); err != nil {
 		return nil, nil, nil, err
 	}
-	if p.isProtectedRelPath(norm) {
+	defaultState := p.resolvedDefaultStateDir()
+	if p.isProtectedRelPathWithDefault(norm, defaultState) {
 		return nil, nil, nil, ErrPolicyPathDenied
 	}
 
@@ -244,7 +258,7 @@ func (p PolicyFS) Open(rel string) (*os.File, fs.FileInfo, func(), error) {
 		_ = root.Close()
 		return nil, nil, nil, err
 	}
-	if p.isProtectedRelPath(resolvedRel) {
+	if resolvedRel != norm && p.isProtectedRelPathWithDefault(resolvedRel, defaultState) {
 		_ = root.Close()
 		return nil, nil, nil, ErrPolicyPathDenied
 	}
@@ -271,7 +285,8 @@ func (p PolicyFS) Stat(rel string) (fs.FileInfo, error) {
 	if err := ValidateRequestRelPath(norm, p.AllowDotfiles); err != nil {
 		return nil, err
 	}
-	if p.isProtectedRelPath(norm) {
+	defaultState := p.resolvedDefaultStateDir()
+	if p.isProtectedRelPathWithDefault(norm, defaultState) {
 		return nil, ErrPolicyPathDenied
 	}
 
@@ -285,7 +300,7 @@ func (p PolicyFS) Stat(rel string) (fs.FileInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.isProtectedRelPath(resolvedRel) {
+	if resolvedRel != norm && p.isProtectedRelPathWithDefault(resolvedRel, defaultState) {
 		return nil, ErrPolicyPathDenied
 	}
 
@@ -310,7 +325,8 @@ func (p PolicyFS) ReadDir(rel string) ([]fs.FileInfo, error) {
 	if err := ValidateRequestRelPath(norm, p.AllowDotfiles); err != nil {
 		return nil, err
 	}
-	if p.isProtectedRelPath(norm) {
+	defaultState := p.resolvedDefaultStateDir()
+	if p.isProtectedRelPathWithDefault(norm, defaultState) {
 		return nil, ErrPolicyPathDenied
 	}
 
@@ -324,7 +340,7 @@ func (p PolicyFS) ReadDir(rel string) ([]fs.FileInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.isProtectedRelPath(resolvedRel) {
+	if resolvedRel != norm && p.isProtectedRelPathWithDefault(resolvedRel, defaultState) {
 		return nil, ErrPolicyPathDenied
 	}
 
@@ -348,11 +364,11 @@ func (p PolicyFS) ReadDir(rel string) ([]fs.FileInfo, error) {
 		if resolvedRel != "." {
 			entryRel = resolvedRel + "/" + name
 		}
-		if IsHiddenEntry(entryRel, p.AllowDotfiles) || p.isProtectedRelPath(entryRel) {
+		if IsHiddenEntry(entryRel, p.AllowDotfiles) || p.isProtectedRelPathWithDefault(entryRel, defaultState) {
 			continue
 		}
 		targetRel, err := p.validateInTreeSymlinks(root, entryRel, p.AllowDotfiles)
-		if err != nil || p.isProtectedRelPath(targetRel) {
+		if err != nil || (targetRel != entryRel && p.isProtectedRelPathWithDefault(targetRel, defaultState)) {
 			continue
 		}
 		targetInfo, err := root.Lstat(targetRel)
@@ -381,7 +397,8 @@ func (p PolicyFS) Walk(rel string, fn func(relPath string, info fs.FileInfo, ope
 	if err := ValidateRequestRelPath(norm, p.AllowDotfiles); err != nil {
 		return err
 	}
-	if p.isProtectedRelPath(norm) {
+	defaultState := p.resolvedDefaultStateDir()
+	if p.isProtectedRelPathWithDefault(norm, defaultState) {
 		return ErrPolicyPathDenied
 	}
 
@@ -395,7 +412,7 @@ func (p PolicyFS) Walk(rel string, fn func(relPath string, info fs.FileInfo, ope
 	if err != nil {
 		return err
 	}
-	if p.isProtectedRelPath(startRel) {
+	if startRel != norm && p.isProtectedRelPathWithDefault(startRel, defaultState) {
 		return ErrPolicyPathDenied
 	}
 	startInfo, err := root.Lstat(startRel)
@@ -406,10 +423,10 @@ func (p PolicyFS) Walk(rel string, fn func(relPath string, info fs.FileInfo, ope
 		return fmt.Errorf("path %q is not a directory", norm)
 	}
 
-	return p.walkDir(root, startRel, "", fn)
+	return p.walkDir(root, startRel, "", defaultState, fn)
 }
 
-func (p PolicyFS) walkDir(root *os.Root, curRootRel, curSubRel string, fn func(relPath string, info fs.FileInfo, open func() (*os.File, error)) error) error {
+func (p PolicyFS) walkDir(root *os.Root, curRootRel, curSubRel, defaultState string, fn func(relPath string, info fs.FileInfo, open func() (*os.File, error)) error) error {
 	entries, err := p.readRootDirEntries(root, curRootRel)
 	if err != nil {
 		return err
@@ -429,7 +446,7 @@ func (p PolicyFS) walkDir(root *os.Root, curRootRel, curSubRel string, fn func(r
 			entrySubRel = curSubRel + "/" + name
 		}
 
-		if IsHiddenEntry(entryRootRel, p.AllowDotfiles) || p.isProtectedRelPath(entryRootRel) {
+		if IsHiddenEntry(entryRootRel, p.AllowDotfiles) || p.isProtectedRelPathWithDefault(entryRootRel, defaultState) {
 			continue
 		}
 
@@ -440,7 +457,7 @@ func (p PolicyFS) walkDir(root *os.Root, curRootRel, curSubRel string, fn func(r
 
 		if linfo.Mode()&fs.ModeSymlink != 0 {
 			resolvedTarget, err := p.validateInTreeSymlinks(root, entryRootRel, p.AllowDotfiles)
-			if err != nil || p.isProtectedRelPath(resolvedTarget) {
+			if err != nil || (resolvedTarget != entryRootRel && p.isProtectedRelPathWithDefault(resolvedTarget, defaultState)) {
 				continue
 			}
 			tinfo, err := root.Lstat(resolvedTarget)
@@ -463,7 +480,7 @@ func (p PolicyFS) walkDir(root *os.Root, curRootRel, curSubRel string, fn func(r
 		}
 
 		if linfo.IsDir() {
-			if err := p.walkDir(root, entryRootRel, entrySubRel, fn); err != nil {
+			if err := p.walkDir(root, entryRootRel, entrySubRel, defaultState, fn); err != nil {
 				return err
 			}
 			continue

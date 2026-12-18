@@ -93,7 +93,7 @@ Every v4 daemon, MCP, or isolated mount passes three fail-closed validation stag
 
 - `internal/watch.WatchHub` attaches `fsnotify` watchers lazily only while at least one browser holds an open SSE stream on `/m/<mount_id>/__dserve_events` (or `/__dserve_events` on isolated mounts; `/__livereload` in legacy mode).
 - Events are debounced (`100ms`) and broadcast without wildcard CORS (`Access-Control-Allow-Origin` is omitted).
-- Injected reload scripts reconnect with exponential backoff and issue a lightweight `HEAD` check inside `es.onerror` before reloading.
+- Injected reload scripts reconnect with exponential backoff and issue a lightweight `HEAD` check inside `es.onerror` before reconnecting (stopping retries on `404`/`410`).
 - Passing `?_dserve_nolive=1` (built into every mount's `nolive_url`) disables script injection for deterministic headless checks.
 - Ignored directories during recursive watches: `.git`, `node_modules`, `vendor`, and dotfiles.
 

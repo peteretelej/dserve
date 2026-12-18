@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 )
 
 type Scope string
@@ -146,7 +147,7 @@ func CanonicalizeAllowRoots(roots []string) ([]string, error) {
 		if err != nil {
 			return nil, WrapError(CodeConfigInvalid, fmt.Sprintf("allow_root %q does not exist or cannot be resolved", r), "ensure every allow_roots directory exists", err)
 		}
-		resolved = filepath.Clean(resolved)
+		resolved = filepath.Clean(canonicalizeFinalPath(resolved))
 		info, err := os.Stat(resolved)
 		if err != nil || !info.IsDir() {
 			return nil, NewError(CodeConfigInvalid, fmt.Sprintf("allow_root %q is not a directory", r), "specify only directories in allow_roots")
@@ -177,7 +178,7 @@ func ResolveAndValidateMount(raw string, opts PolicyOptions) (MountTarget, error
 		}
 		return MountTarget{}, WrapError(CodeInvalidPath, fmt.Sprintf("cannot resolve path %s", raw), "verify the path and any symlinks are valid", err)
 	}
-	canonical = filepath.Clean(canonical)
+	canonical = filepath.Clean(canonicalizeFinalPath(canonical))
 
 	info, err := os.Lstat(canonical)
 	if err != nil {
@@ -346,10 +347,14 @@ func defaultStateDirForOS(homeDir, goos string) string {
 	return path.Join(homeDir, ".dserve")
 }
 
+var hostSystemDirsOnce = sync.OnceValue(func() []string {
+	return computeOSSystemDirsForOS(runtime.GOOS)
+})
+
 // isProtectedCanonicalPathForOS checks whether a full canonical path resolved under a mount
 // violates Stage 1 protected-path exclusions (stateDir, ~/.dserve, OS system dirs, blocked
 // segments/sequences, or disallowed .gemini subtrees).
-func isProtectedCanonicalPathForOS(fullPath, homeDir, stateDir, goos string, scope Scope) bool {
+func isProtectedCanonicalPathForOS(fullPath, homeDir, stateDir, defaultState, goos string, scope Scope) bool {
 	if fullPath == "" {
 		return true
 	}
@@ -361,7 +366,10 @@ func isProtectedCanonicalPathForOS(fullPath, homeDir, stateDir, goos string, sco
 	if stateDir != "" && isPathWithinForOS(fullPath, stateDir, goos) {
 		return true
 	}
-	if defaultState := defaultStateDirForOS(homeDir, goos); defaultState != "" && isPathWithinForOS(fullPath, defaultState, goos) {
+	if defaultState == "" && homeDir != "" {
+		defaultState = defaultStateDirForOS(homeDir, goos)
+	}
+	if defaultState != "" && isPathWithinForOS(fullPath, defaultState, goos) {
 		return true
 	}
 	_, _, segs := splitCanonicalPath(fullPath, goos)
@@ -507,6 +515,13 @@ func isAllowedGeminiPath(canonical, homeDir string, scope Scope) bool {
 }
 
 func osSystemDirsForOS(goos string) []string {
+	if goos == runtime.GOOS {
+		return hostSystemDirsOnce()
+	}
+	return computeOSSystemDirsForOS(goos)
+}
+
+func computeOSSystemDirsForOS(goos string) []string {
 	var raw []string
 	if goos == "windows" {
 		raw = []string{
@@ -573,7 +588,7 @@ func canonicalizeBestEffort(p string) string {
 		return filepath.Clean(p)
 	}
 	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return filepath.Clean(resolved)
+		return filepath.Clean(canonicalizeFinalPath(resolved))
 	}
 
 	// Resolve the deepest existing ancestor so non-existent leaf paths (e.g. ~/.dserve
