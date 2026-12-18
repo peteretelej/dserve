@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -1093,4 +1094,97 @@ func TestOpenBrowserURLValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMCPSubcommandDispatch(t *testing.T) {
+	t.Parallel()
+
+	t.Run("root_help_lists_mcp", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{"-help"}, "4.0.0-test", nil, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		help := stdout.String()
+		for _, cmd := range []string{"up", "ls", "down", "reload", "daemon", "mcp", "version"} {
+			if !strings.Contains(help, cmd) {
+				t.Errorf("-help missing subcommand %q", cmd)
+			}
+		}
+	})
+
+	t.Run("mcp_help", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{"mcp", "--help"}, "4.0.0-test", nil, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "stdio") || !strings.Contains(stdout.String(), "dserve://serves") {
+			t.Errorf("unexpected mcp --help output: %q", stdout.String())
+		}
+	})
+
+	t.Run("mcp_rejects_extra_args", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{"mcp", "unexpected"}, "4.0.0-test", nil, &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("exit code = %d, want 2", code)
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("stdout must remain empty on mcp error, got %q", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), security.CodeInvalidArgs) {
+			t.Errorf("stderr = %q, want [%s]", stderr.String(), security.CodeInvalidArgs)
+		}
+	})
+
+	t.Run("mcp_stdio_clean_jsonrpc_handshake", func(t *testing.T) {
+		t.Parallel()
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		var stderr bytes.Buffer
+
+		doneCh := make(chan int, 1)
+		go func() {
+			defer outW.Close()
+			doneCh <- Run([]string{"mcp"}, "4.0.0-test", inR, outW, &stderr)
+		}()
+
+		initReq := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"cli-test","version":"1.0"}}}` + "\n"
+		if _, err := io.WriteString(inW, initReq); err != nil {
+			t.Fatalf("write initialize request: %v", err)
+		}
+
+		reader := bufio.NewReader(outR)
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read initialize response: %v (stderr=%q)", err, stderr.String())
+		}
+		_ = inW.Close()
+		_ = outR.Close()
+
+		select {
+		case code := <-doneCh:
+			if code != 0 {
+				t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for dserve mcp to exit on stdin EOF")
+		}
+
+		out := strings.TrimSpace(line)
+		if !strings.HasPrefix(out, "{") {
+			t.Fatalf("stdout must contain pure JSON-RPC with zero banner bytes, got %q", out)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal([]byte(out), &resp); err != nil {
+			t.Fatalf("stdout is not valid JSON-RPC: %v (raw=%q)", err, out)
+		}
+		if resp["jsonrpc"] != "2.0" {
+			t.Errorf("unexpected jsonrpc response: %+v", resp)
+		}
+	})
 }

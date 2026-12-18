@@ -1,10 +1,18 @@
 package cli
 
 import (
+	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
+	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/peteretelej/dserve/v3/internal/mcpserver"
 	"github.com/peteretelej/dserve/v3/internal/security"
 )
 
@@ -16,7 +24,6 @@ func Run(args []string, version string, stdin io.Reader, stdout, stderr io.Write
 	if stderr == nil {
 		stderr = io.Discard
 	}
-	_ = stdin
 
 	if len(args) == 0 {
 		return runLegacy(nil, stdout, stderr)
@@ -43,6 +50,8 @@ func Run(args []string, version string, stdin io.Reader, stdout, stderr io.Write
 		return runReload(args[1:], stdout, stderr)
 	case "daemon":
 		return runDaemon(args[1:], version, stdout, stderr)
+	case "mcp":
+		return runMCP(args[1:], version, stdin, stdout, stderr)
 	case "version":
 		return runVersion(args[1:], version, stdout, stderr)
 	default:
@@ -54,6 +63,59 @@ func Run(args []string, version string, stdin io.Reader, stdout, stderr io.Write
 	}
 }
 
+type nopWriteCloser struct {
+	io.Writer
+}
+
+func (nopWriteCloser) Close() error { return nil }
+
+func runMCP(args []string, version string, stdin io.Reader, stdout, stderr io.Writer) int {
+	const usage = `Usage: dserve mcp
+
+Start the dserve Model Context Protocol (MCP) server over stdio.
+
+Tools: serve, list_serves, stop_serve, reload
+Resource: dserve://serves
+`
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	if code, done := parseSubcommandFlags("mcp", fs, args, nil, usage, stdout, stderr); done {
+		return code
+	}
+	if fs.NArg() > 0 {
+		return writeError(stderr, security.NewError(
+			security.CodeInvalidArgs,
+			fmt.Sprintf("unexpected arguments: %s", strings.Join(fs.Args(), " ")),
+			`usage: dserve mcp`,
+		))
+	}
+
+	var transport mcp.Transport
+	if (stdin == nil || stdin == os.Stdin) && stdout == os.Stdout {
+		transport = &mcp.StdioTransport{}
+	} else {
+		r := stdin
+		if r == nil {
+			r = strings.NewReader("")
+		}
+		transport = &mcp.IOTransport{
+			Reader: io.NopCloser(r),
+			Writer: nopWriteCloser{Writer: stdout},
+		}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	srv := mcpserver.New(mcpserver.Options{
+		Version:     version,
+		OpenBrowser: OpenBrowser,
+	})
+	if err := srv.Run(ctx, transport); err != nil && !errors.Is(err, context.Canceled) {
+		return writeError(stderr, err)
+	}
+	return 0
+}
+
 func printCombinedUsage(w io.Writer) {
 	_, _ = fmt.Fprint(w, `dserve - local HTTP file server and persistent multi-mount daemon
 
@@ -63,6 +125,7 @@ Commands:
   down, stop <target|--all> Stop one mount or all active mounts
   reload <target|--all>    Trigger live reload on one mount or all active mounts
   daemon <subcommand>      Manage the background daemon (start|stop|status|restart|logs)
+  mcp                      Start the stdio MCP server (serve, list_serves, stop_serve, reload)
   version [--json]         Print dserve version and Go runtime information
 
 Run "dserve <command> --help" for command-specific flags.
