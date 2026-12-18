@@ -2,6 +2,7 @@ package watch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -21,7 +22,8 @@ const (
 	DefaultDebounce        = 100 * time.Millisecond
 	MaxWatchedDirsPerMount = 500
 
-	legacyMountID = "legacy"
+	eventPumpBuffer = 256
+	legacyMountID   = "legacy"
 )
 
 // MountSpec configures lazy filesystem watching for a registered mount.
@@ -34,6 +36,64 @@ type MountSpec struct {
 	Patterns     []string
 }
 
+type watcherHandle struct {
+	stopCh   chan struct{}
+	done     chan struct{}
+	closeErr error
+}
+
+type eventPump struct {
+	events   chan fsnotify.Event
+	overflow chan struct{}
+	done     chan struct{}
+}
+
+func startEventPump(w *fsnotify.Watcher) *eventPump {
+	p := &eventPump{
+		events:   make(chan fsnotify.Event, eventPumpBuffer),
+		overflow: make(chan struct{}, 1),
+		done:     make(chan struct{}),
+	}
+	go p.run(w)
+	return p
+}
+
+func (p *eventPump) signalOverflow() {
+	select {
+	case p.overflow <- struct{}{}:
+	default:
+	}
+}
+
+func (p *eventPump) run(w *fsnotify.Watcher) {
+	defer close(p.done)
+
+	eventsCh := w.Events
+	errorsCh := w.Errors
+	for eventsCh != nil || errorsCh != nil {
+		select {
+		case ev, ok := <-eventsCh:
+			if !ok {
+				eventsCh = nil
+				continue
+			}
+			select {
+			case p.events <- ev:
+			default:
+				p.signalOverflow()
+			}
+		case err, ok := <-errorsCh:
+			if !ok {
+				errorsCh = nil
+				continue
+			}
+			if errors.Is(err, fsnotify.ErrEventOverflow) {
+				p.signalOverflow()
+			}
+		}
+	}
+}
+
 type mountEntry struct {
 	spec          MountSpec
 	specGen       uint64
@@ -41,7 +101,7 @@ type mountEntry struct {
 	closedCh      chan struct{}
 	closed        bool
 	attaching     chan struct{}
-	watcher       *fsnotify.Watcher
+	watcher       *watcherHandle
 	watcherDone   chan struct{}
 	watcherGen    uint64
 	teardownTimer *time.Timer
@@ -139,7 +199,7 @@ func (h *WatchHub) Register(spec MountSpec) {
 	entry.spec = norm
 	entry.specGen++
 
-	var oldWatcher *fsnotify.Watcher
+	var oldWatcher *watcherHandle
 	var needReattach bool
 	if targetChanged {
 		if entry.teardownTimer != nil {
@@ -153,12 +213,15 @@ func (h *WatchHub) Register(spec MountSpec) {
 		entry.watcherGen++
 		oldWatcher = entry.watcher
 		entry.watcher = nil
+		if oldWatcher != nil {
+			close(oldWatcher.stopCh)
+		}
 		needReattach = len(entry.clients) > 0 && entry.spec.CanonicalDir != ""
 	}
 	h.mu.Unlock()
 
 	if oldWatcher != nil {
-		_ = oldWatcher.Close()
+		<-oldWatcher.done
 	}
 	if needReattach {
 		h.ensureWatcher(context.Background(), norm.ID)
@@ -185,14 +248,14 @@ func (h *WatchHub) Unregister(mountID string) {
 		entry.debounceTimer = nil
 	}
 	entry.watcherGen++
-	w := entry.watcher
+	wh := entry.watcher
 	done := entry.watcherDone
 	entry.watcher = nil
+	if wh != nil {
+		close(wh.stopCh)
+	}
 	h.mu.Unlock()
 
-	if w != nil {
-		_ = w.Close()
-	}
 	if done != nil {
 		<-done
 	}
@@ -258,7 +321,7 @@ func (h *WatchHub) Close() error {
 	}
 	h.closed = true
 
-	var watchers []*fsnotify.Watcher
+	var stopped []*watcherHandle
 	for _, entry := range h.mounts {
 		if !entry.closed {
 			entry.closed = true
@@ -274,20 +337,22 @@ func (h *WatchHub) Close() error {
 		}
 		entry.watcherGen++
 		if entry.watcher != nil {
-			watchers = append(watchers, entry.watcher)
+			wh := entry.watcher
 			entry.watcher = nil
+			close(wh.stopCh)
+			stopped = append(stopped, wh)
 		}
 	}
 	clear(h.mounts)
 	h.mu.Unlock()
 
+	h.wg.Wait()
 	var firstErr error
-	for _, w := range watchers {
-		if err := w.Close(); err != nil && firstErr == nil {
-			firstErr = err
+	for _, wh := range stopped {
+		if wh.closeErr != nil && firstErr == nil {
+			firstErr = wh.closeErr
 		}
 	}
-	h.wg.Wait()
 	return firstErr
 }
 
@@ -440,11 +505,12 @@ func (h *WatchHub) teardownIfIdle(mountID string, gen uint64) {
 		entry.debounceTimer = nil
 	}
 	entry.watcherGen++
-	w := entry.watcher
+	wh := entry.watcher
 	entry.watcher = nil
+	if wh != nil {
+		close(wh.stopCh)
+	}
 	h.mu.Unlock()
-
-	_ = w.Close()
 }
 
 func (h *WatchHub) ensureWatcher(ctx context.Context, mountID string) bool {
@@ -483,7 +549,7 @@ func (h *WatchHub) ensureWatcher(ctx context.Context, mountID string) bool {
 		specGen := entry.specGen
 		h.mu.Unlock()
 
-		w, watchedDirs, capReached, err := buildWatcher(spec)
+		w, pump, watchedDirs, capReached, err := buildWatcher(spec)
 
 		h.mu.Lock()
 		entry.attaching = nil
@@ -504,6 +570,7 @@ func (h *WatchHub) ensureWatcher(ctx context.Context, mountID string) bool {
 			retrySpec := stillOpen && len(entry.clients) > 0 && entry.specGen != specGen
 			h.mu.Unlock()
 			_ = w.Close()
+			<-pump.done
 			if retrySpec {
 				continue
 			}
@@ -512,9 +579,12 @@ func (h *WatchHub) ensureWatcher(ctx context.Context, mountID string) bool {
 
 		entry.watcherGen++
 		gen := entry.watcherGen
-		done := make(chan struct{})
-		entry.watcher = w
-		entry.watcherDone = done
+		wh := &watcherHandle{
+			stopCh: make(chan struct{}),
+			done:   make(chan struct{}),
+		}
+		entry.watcher = wh
+		entry.watcherDone = wh.done
 		warnFn := h.OnWarn
 		h.wg.Add(1)
 		h.mu.Unlock()
@@ -523,7 +593,7 @@ func (h *WatchHub) ensureWatcher(ctx context.Context, mountID string) bool {
 			warnFn(mountID, fmt.Sprintf("watch directory cap (%d) reached for %s", MaxWatchedDirsPerMount, spec.CanonicalDir))
 		}
 
-		go h.watchLoop(mountID, gen, spec.CanonicalDir, spec.FileBase, w, watchedDirs, capReached, done)
+		go h.watchLoop(mountID, gen, spec.CanonicalDir, spec.FileBase, w, pump, watchedDirs, capReached, wh)
 		return true
 	}
 }
@@ -534,19 +604,33 @@ func (h *WatchHub) watchLoop(
 	canonicalDir string,
 	fileBase string,
 	w *fsnotify.Watcher,
+	pump *eventPump,
 	watchedDirs map[string]struct{},
 	warnedCap bool,
-	done chan struct{},
+	wh *watcherHandle,
 ) {
 	defer h.wg.Done()
-	defer close(done)
+	defer close(wh.done)
+	defer func() {
+		wh.closeErr = w.Close()
+		<-pump.done
+	}()
 
 	for {
 		select {
-		case event, ok := <-w.Events:
-			if !ok {
-				return
-			}
+		case <-wh.stopCh:
+			return
+		default:
+		}
+
+		select {
+		case <-wh.stopCh:
+			return
+		case <-pump.done:
+			return
+		case <-pump.overflow:
+			h.scheduleDebounce(mountID, gen)
+		case event := <-pump.events:
 			if fileBase != "" {
 				if event.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename) != 0 &&
 					matchesFileBase(filepath.Base(event.Name), fileBase) {
@@ -556,10 +640,10 @@ func (h *WatchHub) watchLoop(
 			}
 
 			if event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
-				removeWatchedTree(w, watchedDirs, filepath.Clean(event.Name))
+				removeWatchedTree(w, watchedDirs, filepath.Clean(event.Name), wh.stopCh)
 			}
 			if event.Op&fsnotify.Create != 0 {
-				if addNewSubdirs(w, watchedDirs, canonicalDir, event.Name) && !warnedCap {
+				if addNewSubdirs(w, watchedDirs, canonicalDir, event.Name, wh.stopCh) && !warnedCap {
 					warnedCap = true
 					h.emitWarn(mountID, fmt.Sprintf("watch directory cap (%d) reached for %s", MaxWatchedDirsPerMount, canonicalDir))
 				}
@@ -569,11 +653,6 @@ func (h *WatchHub) watchLoop(
 				if h.matchesMountPattern(mountID, gen, event.Name) {
 					h.scheduleDebounce(mountID, gen)
 				}
-			}
-
-		case _, ok := <-w.Errors:
-			if !ok {
-				return
 			}
 		}
 	}
@@ -639,18 +718,20 @@ func (h *WatchHub) fireDebounce(mountID string, gen uint64) {
 	}
 }
 
-func buildWatcher(spec MountSpec) (*fsnotify.Watcher, map[string]struct{}, bool, error) {
+func buildWatcher(spec MountSpec) (*fsnotify.Watcher, *eventPump, map[string]struct{}, bool, error) {
 	w, err := fsnotify.NewWatcher()
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, nil, false, err
 	}
+	pump := startEventPump(w)
 
 	if spec.FileBase != "" {
 		if err := w.Add(spec.CanonicalDir); err != nil {
 			_ = w.Close()
-			return nil, nil, false, err
+			<-pump.done
+			return nil, nil, nil, false, err
 		}
-		return w, nil, false, nil
+		return w, pump, nil, false, nil
 	}
 
 	watchedDirs := make(map[string]struct{})
@@ -692,17 +773,23 @@ func buildWatcher(spec MountSpec) (*fsnotify.Watcher, map[string]struct{}, bool,
 
 	if rootErr != nil {
 		_ = w.Close()
-		return nil, nil, false, rootErr
+		<-pump.done
+		return nil, nil, nil, false, rootErr
 	}
-	return w, watchedDirs, capReached, nil
+	return w, pump, watchedDirs, capReached, nil
 }
 
-func removeWatchedTree(w *fsnotify.Watcher, watchedDirs map[string]struct{}, removed string) {
+func removeWatchedTree(w *fsnotify.Watcher, watchedDirs map[string]struct{}, removed string, stopCh <-chan struct{}) {
 	if _, ok := watchedDirs[removed]; !ok {
 		return
 	}
 	prefix := removed + string(os.PathSeparator)
 	for dir := range watchedDirs {
+		select {
+		case <-stopCh:
+			return
+		default:
+		}
 		if dir == removed || strings.HasPrefix(dir, prefix) {
 			delete(watchedDirs, dir)
 			_ = w.Remove(dir)
@@ -710,7 +797,13 @@ func removeWatchedTree(w *fsnotify.Watcher, watchedDirs map[string]struct{}, rem
 	}
 }
 
-func addNewSubdirs(w *fsnotify.Watcher, watchedDirs map[string]struct{}, rootDir, createdPath string) bool {
+func addNewSubdirs(w *fsnotify.Watcher, watchedDirs map[string]struct{}, rootDir, createdPath string, stopCh <-chan struct{}) bool {
+	select {
+	case <-stopCh:
+		return false
+	default:
+	}
+
 	info, err := os.Lstat(createdPath)
 	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return false
@@ -723,6 +816,11 @@ func addNewSubdirs(w *fsnotify.Watcher, watchedDirs map[string]struct{}, rootDir
 
 	var capReached bool
 	_ = filepath.WalkDir(cleanCreated, func(p string, d fs.DirEntry, walkErr error) error {
+		select {
+		case <-stopCh:
+			return fs.SkipAll
+		default:
+		}
 		if walkErr != nil {
 			return nil
 		}

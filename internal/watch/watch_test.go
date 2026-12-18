@@ -1074,3 +1074,194 @@ func TestLiveReloadScriptContent(t *testing.T) {
 		t.Error("script must not contain legacy 1s error reload storm")
 	}
 }
+
+func TestWatchHubDirectoryBurstAndConcurrentShutdown(t *testing.T) {
+	t.Parallel()
+
+	t.Run("directory create and remove burst over 50 events", func(t *testing.T) {
+		t.Parallel()
+
+		root := t.TempDir()
+		hub := NewWatchHubWithTiming(100*time.Millisecond, 30*time.Millisecond)
+		hub.Register(MountSpec{ID: "burst", CanonicalDir: root})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hub.ServeMountSSE("burst", w, r)
+		}))
+		defer srv.Close()
+
+		client := connectSSE(t, srv.URL)
+
+		const burstDirs = 150
+		dirs := make([]string, burstDirs)
+		for i := range burstDirs {
+			d := filepath.Join(root, fmt.Sprintf("dir-%03d", i))
+			dirs[i] = d
+			if err := os.Mkdir(d, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(d, "page.html"), []byte("x"), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, d := range dirs {
+			if err := os.RemoveAll(d); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if ok, err := client.waitReload(3 * time.Second); err != nil || !ok {
+			client.close()
+			_ = hub.Close()
+			t.Fatalf("expected reload during >50-event directory burst: ok=%v err=%v", ok, err)
+		}
+
+		// Drain any queued burst reload, then confirm the watcher remains responsive.
+		time.Sleep(150 * time.Millisecond)
+		for {
+			select {
+			case <-client.reloads:
+			default:
+				goto drained
+			}
+		}
+	drained:
+		if err := os.WriteFile(filepath.Join(root, "post-burst.html"), []byte("ok"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := client.waitReload(3 * time.Second); err != nil || !ok {
+			client.close()
+			_ = hub.Close()
+			t.Fatalf("expected reload after burst settled: ok=%v err=%v", ok, err)
+		}
+
+		client.close()
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- hub.Close()
+		}()
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("hub.Close returned error: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("hub.Close hung after directory burst")
+		}
+	})
+
+	for _, mode := range []string{"unregister", "close"} {
+		t.Run("concurrent "+mode+" during directory burst", func(t *testing.T) {
+			t.Parallel()
+
+			for iter := range 4 {
+				root := t.TempDir()
+				hub := NewWatchHubWithTiming(100*time.Millisecond, 30*time.Millisecond)
+				hub.Register(MountSpec{ID: "m1", CanonicalDir: root})
+
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					hub.ServeMountSSE("m1", w, r)
+				}))
+
+				client := connectSSE(t, srv.URL)
+				if got := hub.ActiveWatchCount(); got != 1 {
+					client.close()
+					srv.Close()
+					_ = hub.Close()
+					t.Fatalf("iter %d: ActiveWatchCount = %d, want 1", iter, got)
+				}
+
+				stopBurst := make(chan struct{})
+				burstStarted := make(chan struct{})
+				var burstWG sync.WaitGroup
+				burstWG.Add(1)
+				go func() {
+					defer burstWG.Done()
+					started := false
+					for round := 0; ; round++ {
+						select {
+						case <-stopBurst:
+							return
+						default:
+						}
+						for i := range 60 {
+							select {
+							case <-stopBurst:
+								return
+							default:
+							}
+							d := filepath.Join(root, fmt.Sprintf("r%d-d%02d", round, i))
+							_ = os.Mkdir(d, 0755)
+							_ = os.WriteFile(filepath.Join(d, "f.html"), []byte("v"), 0644)
+							_ = os.RemoveAll(d)
+							if !started && i == 15 {
+								started = true
+								close(burstStarted)
+							}
+						}
+					}
+				}()
+
+				select {
+				case <-burstStarted:
+				case <-time.After(3 * time.Second):
+					close(stopBurst)
+					burstWG.Wait()
+					client.close()
+					srv.Close()
+					_ = hub.Close()
+					t.Fatalf("iter %d: burst writer failed to start", iter)
+				}
+
+				opDone := make(chan error, 1)
+				go func() {
+					if mode == "unregister" {
+						hub.Unregister("m1")
+						opDone <- nil
+					} else {
+						opDone <- hub.Close()
+					}
+				}()
+
+				select {
+				case err := <-opDone:
+					if err != nil {
+						close(stopBurst)
+						burstWG.Wait()
+						client.close()
+						srv.Close()
+						t.Fatalf("iter %d: %s returned error: %v", iter, mode, err)
+					}
+				case <-time.After(5 * time.Second):
+					close(stopBurst)
+					burstWG.Wait()
+					client.close()
+					srv.Close()
+					t.Fatalf("iter %d: %s hung during concurrent directory burst", iter, mode)
+				}
+
+				closed, readErr := client.waitClosed(2 * time.Second)
+				close(stopBurst)
+				burstWG.Wait()
+				client.close()
+				srv.Close()
+				if mode == "unregister" {
+					if err := hub.Close(); err != nil {
+						t.Fatalf("iter %d: hub.Close after Unregister failed: %v", iter, err)
+					}
+				}
+
+				if !closed {
+					t.Fatalf("iter %d: SSE client did not exit after %s", iter, mode)
+				}
+				if readErr != nil {
+					t.Fatalf("iter %d: SSE client read error after %s: %v", iter, mode, readErr)
+				}
+				if got := hub.ActiveWatchCount(); got != 0 {
+					t.Fatalf("iter %d: ActiveWatchCount after %s = %d, want 0", iter, mode, got)
+				}
+			}
+		})
+	}
+}
