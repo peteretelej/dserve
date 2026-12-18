@@ -1,6 +1,10 @@
 package main
 
-import "time"
+import (
+	"time"
+
+	"github.com/peteretelej/dserve/v3/internal/watch"
+)
 
 type Config struct {
 	Dir        string // directory to serve (default ".")
@@ -10,7 +14,7 @@ type Config struct {
 	Auth       *AuthCreds
 	Compress   bool
 	SPA        string // empty = disabled, otherwise fallback file
-	LiveReload *LiveReload
+	LiveReload *watch.LegacyLiveReload
 	Upload     *UploadConfig
 	Zip        bool
 	WebUI      bool

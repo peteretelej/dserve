@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/peteretelej/dserve/v3/internal/tlsutil"
+	"github.com/peteretelej/dserve/v3/internal/watch"
 )
 
 type optStringFlag struct {
@@ -200,7 +201,7 @@ func main() {
 	}
 
 	if opts.live.set {
-		lr, err := NewLiveReload(opts.live.val)
+		lr, err := watch.NewLegacy(opts.live.val)
 		if err != nil {
 			log.Fatalf("Failed to initialize live reload: %v", err)
 		}
@@ -278,7 +279,7 @@ func newHandler(cfg *Config) http.Handler {
 	if cfg.WebUI {
 		browseHandler := http.StripPrefix("/__browse", uiHandler(rootDir, "/__browse", uploadEnabled, cfg.Zip, cfg.Dotfiles))
 		if cfg.LiveReload != nil {
-			browseHandler = liveReloadMiddleware(browseHandler, cfg.LiveReload)
+			browseHandler = watch.Middleware(browseHandler, "/__livereload", true)
 		}
 		mux.Handle("/__browse/", browseHandler)
 	}
@@ -291,13 +292,13 @@ func newHandler(cfg *Config) http.Handler {
 	}
 
 	// Static chain from innermost to outermost:
-	// fileServer -> spaMiddleware -> liveReloadMiddleware -> gzipMiddleware.
+	// fileServer -> spaMiddleware -> watch.Middleware -> gzipMiddleware.
 	if cfg.SPA != "" {
 		fsHandler = spaMiddleware(fsHandler, rootDir, cfg.SPA, cfg.Dotfiles)
 	}
 
 	if cfg.LiveReload != nil {
-		fsHandler = liveReloadMiddleware(fsHandler, cfg.LiveReload)
+		fsHandler = watch.Middleware(fsHandler, "/__livereload", true)
 	}
 
 	if cfg.Compress {

@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/peteretelej/dserve/v3/internal/watch"
 )
 
 var fakeFSHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "fs") })
@@ -188,7 +190,7 @@ func TestBasicAuthProtectsAllEndpoints(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "index.html"), []byte("<html><body>home</body></html>"), 0644)
 	_ = os.WriteFile(filepath.Join(dir, "secret.txt"), []byte("secret"), 0644)
 
-	lr, err := NewLiveReload("*")
+	lr, err := watch.NewLegacy("*")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +271,7 @@ func TestLiveReloadWithCompressDoesNotCorruptHTML(t *testing.T) {
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "index.html"), []byte("<!DOCTYPE html><html><body><h1>Hello</h1></body></html>"), 0644)
 
-	lr, err := NewLiveReload("*")
+	lr, err := watch.NewLegacy("*")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -308,7 +310,7 @@ func TestLiveReloadWithCompressDoesNotCorruptHTML(t *testing.T) {
 				t.Fatalf("failed reading gzip body: %v", err)
 			}
 			html := string(decompressed)
-			if !strings.Contains(html, "<h1>Hello</h1>") || !strings.Contains(html, "EventSource('/__livereload')") {
+			if !strings.Contains(html, "<h1>Hello</h1>") || !strings.Contains(html, `"/__livereload"`) || !strings.Contains(html, "EventSource") {
 				t.Errorf("unexpected decompressed HTML: %q", html)
 			}
 		})
@@ -323,7 +325,7 @@ func TestWebUILiveReloadInjectsBrowseHTML(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "page.htm"), []byte("<html><body><p>Legacy</p></body></html>"), 0644)
 	_ = os.WriteFile(filepath.Join(dir, "app.js"), []byte("console.log('ok');"), 0644)
 
-	lr, err := NewLiveReload("*")
+	lr, err := watch.NewLegacy("*")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +368,7 @@ func TestWebUILiveReloadInjectsBrowseHTML(t *testing.T) {
 			if !strings.Contains(body, tt.wantSubstr) {
 				t.Errorf("GET %s: missing %q in body %q", tt.target, tt.wantSubstr, body)
 			}
-			hasReload := strings.Contains(body, "EventSource('/__livereload')")
+			hasReload := strings.Contains(body, `"/__livereload"`) && strings.Contains(body, "EventSource")
 			if hasReload != tt.wantReload {
 				t.Errorf("GET %s: live reload injected=%v, want %v", tt.target, hasReload, tt.wantReload)
 			}
