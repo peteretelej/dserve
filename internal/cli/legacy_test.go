@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bytes"
@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/peteretelej/dserve/v3/internal/security"
 	"github.com/peteretelej/dserve/v3/internal/watch"
 )
 
@@ -37,15 +38,15 @@ func TestAuthInit(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {
 			t.Parallel()
-			c, err := parseBasicAuth(tt.input)
+			c, err := security.ParseBasicAuth(tt.input)
 			if (err != nil) != tt.wantErr {
-				t.Errorf("parseBasicAuth(%q) error = %v, wantErr %v", tt.input, err, tt.wantErr)
+				t.Errorf("ParseBasicAuth(%q) error = %v, wantErr %v", tt.input, err, tt.wantErr)
 			}
 			if tt.wantNil && c != nil {
-				t.Errorf("parseBasicAuth(%q) creds should be nil", tt.input)
+				t.Errorf("ParseBasicAuth(%q) creds should be nil", tt.input)
 			}
 			if !tt.wantNil && c == nil {
-				t.Errorf("parseBasicAuth(%q) creds should not be nil", tt.input)
+				t.Errorf("ParseBasicAuth(%q) creds should not be nil", tt.input)
 			}
 		})
 	}
@@ -53,7 +54,7 @@ func TestAuthInit(t *testing.T) {
 
 func TestAuthInitParsesCorrectly(t *testing.T) {
 	t.Parallel()
-	c, err := parseBasicAuth("myuser:mypassword")
+	c, err := security.ParseBasicAuth("myuser:mypassword")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -67,7 +68,7 @@ func TestAuthInitParsesCorrectly(t *testing.T) {
 
 func TestValidBasicAuth(t *testing.T) {
 	t.Parallel()
-	creds := &AuthCreds{
+	creds := &security.AuthCreds{
 		Username: "test",
 		Password: "want12345",
 	}
@@ -94,7 +95,7 @@ func TestValidBasicAuth(t *testing.T) {
 			req.Header.Set("Authorization",
 				fmt.Sprintf("Basic %s", base64.StdEncoding.EncodeToString(auth)))
 
-			valid := validBasicAuth(req, creds)
+			valid := security.ValidBasicAuth(req, creds)
 			if tt.valid != valid {
 				t.Errorf("expected valid %t, got %t", tt.valid, valid)
 			}
@@ -105,26 +106,26 @@ func TestValidBasicAuth(t *testing.T) {
 func TestValidBasicAuthNoCreds(t *testing.T) {
 	t.Parallel()
 	req, _ := http.NewRequest("GET", "/", nil)
-	if validBasicAuth(req, nil) {
-		t.Error("validBasicAuth should return false when creds is nil")
+	if security.ValidBasicAuth(req, nil) {
+		t.Error("ValidBasicAuth should return false when creds is nil")
 	}
 }
 
 func TestValidBasicAuthNoHeader(t *testing.T) {
 	t.Parallel()
-	creds := &AuthCreds{Username: "test", Password: "pass"}
+	creds := &security.AuthCreds{Username: "test", Password: "pass"}
 
 	req, _ := http.NewRequest("GET", "/", nil)
-	if validBasicAuth(req, creds) {
-		t.Error("validBasicAuth should return false when no auth header")
+	if security.ValidBasicAuth(req, creds) {
+		t.Error("ValidBasicAuth should return false when no auth header")
 	}
 }
 
 func TestBASICAUTH(t *testing.T) {
 	t.Parallel()
-	creds := &AuthCreds{Username: "user", Password: "pass"}
+	creds := &security.AuthCreds{Username: "user", Password: "pass"}
 
-	handler := basicAuthMiddleware(fakeFSHandler, creds)
+	handler := security.BasicAuthMiddleware(fakeFSHandler, creds)
 
 	t.Run("rejects unauthenticated", func(t *testing.T) {
 		req := httptest.NewRequest("GET", "/", nil)
@@ -169,7 +170,7 @@ func TestPolicyFSAllDepthDotfilesAndSecrets(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "path", "to", ".env"), []byte("NESTED=1"), 0644)
 	_ = os.WriteFile(filepath.Join(dir, "path", "to", "id_rsa"), []byte("key"), 0644)
 
-	handler := newHandler(&Config{Dir: dir})
+	handler := NewLegacyHandler(&Config{Dir: dir})
 
 	tests := []struct {
 		path       string
@@ -213,9 +214,9 @@ func TestBasicAuthProtectsAllEndpoints(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = lr.Close() })
 
-	handler := newHandler(&Config{
+	handler := NewLegacyHandler(&Config{
 		Dir:        dir,
-		Auth:       &AuthCreds{Username: "admin", Password: "secret"},
+		Auth:       &security.AuthCreds{Username: "admin", Password: "secret"},
 		SPA:        "index.html",
 		Compress:   true,
 		LiveReload: lr,
@@ -294,7 +295,7 @@ func TestLiveReloadWithCompressDoesNotCorruptHTML(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = lr.Close() })
 
-	handler := newHandler(&Config{
+	handler := NewLegacyHandler(&Config{
 		Dir:        dir,
 		Compress:   true,
 		LiveReload: lr,
@@ -348,7 +349,7 @@ func TestWebUILiveReloadInjectsBrowseHTML(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = lr.Close() })
 
-	handler := newHandler(&Config{
+	handler := NewLegacyHandler(&Config{
 		Dir:        dir,
 		WebUI:      true,
 		LiveReload: lr,
@@ -486,5 +487,17 @@ func TestParseFlagsOptionalLiveAndSPA(t *testing.T) {
 				t.Errorf("got local=%v auth=%q port=%d dir=%q", opts.local, opts.basicauth, opts.port, opts.dir)
 			}
 		})
+	}
+}
+
+func TestParseFlagsRejectsUnexpectedTrailingArgs(t *testing.T) {
+	t.Parallel()
+
+	_, err := parseFlags([]string{"-port", "9011", "unexpected-positional"})
+	if err == nil {
+		t.Fatal("expected error for unexpected trailing argument in legacy mode")
+	}
+	if security.CodeOf(err) != security.CodeInvalidArgs {
+		t.Errorf("expected code %s, got %q (%v)", security.CodeInvalidArgs, security.CodeOf(err), err)
 	}
 }
