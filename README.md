@@ -202,7 +202,7 @@ See [docs/design.md](docs/design.md) for technical details.
 
 ## Requirements
 
-- Go 1.25+ (for building from source)
+- Go 1.27+ (for building from source)
 - Windows 10+ / macOS / Linux / FreeBSD
 
 > Windows 7/8 users: use [v2.2.4](https://github.com/peteretelej/dserve/releases/tag/v2.2.4)

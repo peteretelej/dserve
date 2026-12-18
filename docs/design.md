@@ -4,7 +4,7 @@ This document covers the technical design and implementation details of dserve v
 
 ## Architecture
 
-dserve is a single-binary HTTP file server, persistent multi-mount daemon, and stdio MCP server written in Go 1.25. A thin `main.go` delegates to `internal/cli`, which dispatches v4 subcommands (`up`, `ls`, `down`, `reload`, `daemon`, `mcp`, `version`) before legacy v3 flag normalization (`dserve [flags]` on port `9011`).
+dserve is a single-binary HTTP file server, persistent multi-mount daemon, and stdio MCP server written in Go 1.27. A thin `main.go` delegates to `internal/cli`, which dispatches v4 subcommands (`up`, `ls`, `down`, `reload`, `daemon`, `mcp`, `version`) before legacy v3 flag normalization (`dserve [flags]` on port `9011`).
 
 ### HTTP Request Middleware Chain
 
@@ -115,7 +115,7 @@ dserve keeps strictly three direct third-party dependencies:
 | `github.com/yuin/goldmark` | Server-side CommonMark/GFM Markdown rendering |
 | `github.com/modelcontextprotocol/go-sdk` | Official MCP Go SDK for `dserve mcp` stdio transport and schemas |
 
-All other functionality uses the Go 1.25 standard library.
+All other functionality uses the Go 1.27 standard library.
 
 ## Building & Testing
 
